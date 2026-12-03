@@ -2794,6 +2794,7 @@
 
     function ManageBookingCalendar() {
       this.isClosedDay = bind(this.isClosedDay, this);
+      this.isTooSoonForPickupLocation = bind(this.isTooSoonForPickupLocation, this);
       this.getInventoryPool = bind(this.getInventoryPool, this);
       this.selectedPartitions = bind(this.selectedPartitions, this);
       this.setupPartitionSelector = bind(this.setupPartitionSelector, this);
@@ -2806,6 +2807,7 @@
 
     ManageBookingCalendar.prototype.setup = function(options) {
       this.partitionSelector_el = this.el.find("select#booking-calendar-partitions");
+      this.startDateDisabled = options.startDateDisabled;
       if (options.startDateDisabled) {
         this.startDate_el.prop("disabled", true);
         this.startDate_el.val(moment().format("YYYY-MM-DD"));
@@ -2898,10 +2900,25 @@
       return App.InventoryPool.current;
     };
 
+    ManageBookingCalendar.prototype.isTooSoonForPickupLocation = function(date) {
+      var advanceDays, ip;
+      if (this.startDateDisabled) {
+        return false;
+      }
+      if (!_.any(this.reservations, function(r) {
+        return r.pickup_location_id;
+      })) {
+        return false;
+      }
+      ip = this.getInventoryPool();
+      advanceDays = Math.max(ip.borrow_reservation_advance_days || 0, ip.transfer_buffer_before_pick_up || 0);
+      return moment(date).isBefore(ip.earliestPossiblePickupDate(advanceDays), 'day');
+    };
+
     ManageBookingCalendar.prototype.isClosedDay = function(date) {
       var ip;
       ip = this.getInventoryPool();
-      return ManageBookingCalendar.__super__.isClosedDay.apply(this, arguments) || !ip.isVisitPossible(moment(date));
+      return ManageBookingCalendar.__super__.isClosedDay.apply(this, arguments) || !ip.isVisitPossible(moment(date)) || this.isTooSoonForPickupLocation(date);
     };
 
     return ManageBookingCalendar;
@@ -3527,6 +3544,17 @@
     return (App.Order.url()) + "/" + this.id + "/hand_over";
   };
 
+  window.App.Order.prototype.alternativePickupLocationsEnabled = function() {
+    var ref;
+    return !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0);
+  };
+
+  window.App.Order.prototype.hasAlternativePickupLocation = function() {
+    return _.some(this.reservations().all(), function(r) {
+      return !!r.pickup_location_id;
+    });
+  };
+
 }).call(this);
 (function() {
   window.App.Partition.url = (function(_this) {
@@ -3714,6 +3742,87 @@
       item_id: null
     });
     return App.Reservation.trigger("update", this);
+  };
+
+  window.App.Reservation.prototype.alternativePickupLocationsEnabled = function() {
+    var ref;
+    return !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0);
+  };
+
+  window.App.Reservation.prototype.pickupLocationName = function() {
+    var ref;
+    return (ref = this.pickup_location) != null ? ref.name : void 0;
+  };
+
+  window.App.Reservation.prototype.showsPickupLocation = function() {
+    return this.eligibleForCourier() && !!this.pickupLocationName();
+  };
+
+  window.App.Reservation.prototype.modelIsTransportable = function() {
+    var ref;
+    return !!((ref = this.model()) != null ? ref.transportable : void 0);
+  };
+
+  window.App.Reservation.prototype.eligibleForCourier = function() {
+    return this.alternativePickupLocationsEnabled() && !!this.pickup_location_id && this.modelIsTransportable();
+  };
+
+  window.App.Reservation.prototype.showsHandedToCourierForPickup = function() {
+    return this.eligibleForCourier() && this.status === "approved";
+  };
+
+  window.App.Reservation.prototype.showsHandedToCourierForReturn = function() {
+    return this.eligibleForCourier() && this.status === "signed" && !this.option_id;
+  };
+
+  window.App.Reservation.prototype.handedToCourierForPickup = function() {
+    return !!this.sent_to_pickup_location_at;
+  };
+
+  window.App.Reservation.prototype.handedToCourierForReturn = function() {
+    return !!this.sent_back_to_main_location_at;
+  };
+
+  window.App.Reservation.prototype.toggleCourier = function(direction, handed, options) {
+    if (options == null) {
+      options = {};
+    }
+    return $.ajax({
+      url: "/manage/" + App.InventoryPool.current.id + "/reservations/" + this.id + "/toggle_courier",
+      type: "POST",
+      data: {
+        direction: direction,
+        handed: handed
+      }
+    }).done((function(_this) {
+      return function(data) {
+        var i, key, len, ref, root;
+        if (typeof data === "string") {
+          data = JSON.parse(data);
+        }
+        root = _this.constructor.irecords[_this.id] || _this;
+        if (data != null) {
+          ref = ["sent_to_pickup_location_at", "sent_to_pickup_location_by_user_id", "sent_back_to_main_location_at", "sent_back_to_main_location_by_user_id", "pickup_location_id", "pickup_location"];
+          for (i = 0, len = ref.length; i < len; i++) {
+            key = ref[i];
+            if (Object.prototype.hasOwnProperty.call(data, key)) {
+              root[key] = data[key];
+            }
+          }
+        }
+        return typeof options.onSuccess === "function" ? options.onSuccess(data) : void 0;
+      };
+    })(this)).fail((function(_this) {
+      return function(e) {
+        var msg, ref;
+        msg = ((ref = e.responseJSON) != null ? ref.message : void 0) || e.responseText;
+        App.Flash({
+          type: "error",
+          message: msg
+        });
+        return typeof options.onError === "function" ? options.onError(e) : void 0;
+      };
+    })(this));
   };
 
 }).call(this);
@@ -4004,7 +4113,7 @@
       new App.UserCellTooltipController({
         el: this.el
       });
-      this.pagination = new App.OrdersPaginationController({
+      this.pagination = new App.OnDemandPaginationController({
         el: this.list,
         fetch: this.fetch
       });
@@ -4033,19 +4142,24 @@
     ContractsIndexController.prototype.reset = function() {
       this.contracts = {};
       this.finished = false;
-      this.list.html(App.Render("manage/views/lists/loading"));
-      this.fetch(1, this.list);
-      return this.pagination.page = 1;
+      this.list.html(App.Render("manage/views/lists/loading_page", 1, {
+        page: 1
+      }));
+      return this.pagination.loadPage(this.list.find(".loading-page"));
     };
 
     ContractsIndexController.prototype.fetch = function(page, target) {
-      return this.fetchContracts(page).done((function(_this) {
+      return this.fetchContracts(page).then((function(_this) {
         return function() {
-          return _this.fetchUsers(page).done(function() {
-            return _this.fetchReservations(page, function() {
-              return _this.render(target, _this.contracts[page], page);
-            });
-          });
+          return _this.fetchUsers(page);
+        };
+      })(this)).then((function(_this) {
+        return function() {
+          return _this.fetchReservations(page);
+        };
+      })(this)).then((function(_this) {
+        return function() {
+          return _this.render(target, _this.contracts[page], page);
         };
       })(this));
     };
@@ -4074,9 +4188,7 @@
         return function(data, status, xhr) {
           var contracts, datum;
           _this.pagination.set(JSON.parse(xhr.getResponseHeader("X-Pagination")));
-          if (data.length === 0) {
-            _this.finished = true;
-          }
+          _this.finished = data.length < _this.pagination.perPage;
           contracts = (function() {
             var i, len, results;
             results = [];
@@ -4091,24 +4203,22 @@
       })(this));
     };
 
-    ContractsIndexController.prototype.fetchReservations = function(page, callback) {
-      var done, ids;
+    ContractsIndexController.prototype.fetchReservations = function(page) {
+      var ids, requests;
       ids = _.map(this.contracts[page], function(o) {
         return o.id;
       });
-      if (!ids.length) {
-        callback();
-      }
-      done = _.after(Math.ceil(ids.length / 50), callback);
-      return _(ids).each_slice(50, (function(_this) {
+      requests = [];
+      _(ids).each_slice(50, (function(_this) {
         return function(slice) {
-          return App.Reservation.ajaxFetch({
+          return requests.push(App.Reservation.ajaxFetch({
             data: $.param({
               contract_ids: slice
             })
-          }).done(done);
+          }));
         };
       })(this));
+      return $.when.apply($, requests);
     };
 
     ContractsIndexController.prototype.fetchUsers = function(page) {
@@ -4119,13 +4229,7 @@
         return App.User.exists(id) == null;
       });
       if (!ids.length) {
-        return {
-          done: (function(_this) {
-            return function(c) {
-              return c();
-            };
-          })(this)
-        };
+        return $.when();
       }
       return App.User.ajaxFetch({
         data: $.param({
@@ -4150,17 +4254,13 @@
     };
 
     ContractsIndexController.prototype.render = function(target, data, page) {
-      var nextPage;
       target.removeClass('loading-page');
       target.html(App.Render("manage/views/contracts/line", data, {
         accessRight: App.AccessRight,
         currentUserRole: App.User.current.role
       }));
-      if (!this.finished && $('.loading-page').length === 0) {
-        nextPage = page + 1;
-        return this.list.append(App.Render("manage/views/lists/loading_page", nextPage, {
-          page: nextPage
-        }));
+      if (!this.finished) {
+        return this.pagination.appendNextPage(this.list, page);
       }
     };
 
@@ -4766,6 +4866,7 @@
 
     function SearchResultsController() {
       this.render = bind(this.render, this);
+      this.fetchRelated = bind(this.fetchRelated, this);
       this._fetch = bind(this._fetch, this);
       this.reset = bind(this.reset, this);
       SearchResultsController.__super__.constructor.apply(this, arguments);
@@ -4774,7 +4875,7 @@
         currentUserRole: App.User.current.role,
         currentInventoryPool: App.InventoryPool.current
       };
-      this.pagination = new App.ListPaginationController({
+      this.pagination = new App.OnDemandPaginationController({
         el: this.list,
         fetch: this._fetch
       });
@@ -4783,22 +4884,19 @@
 
     SearchResultsController.prototype.reset = function() {
       this.records = {};
-      this.list.html(App.Render("manage/views/lists/loading"));
-      return this._fetch(1, this.list);
+      this.finished = false;
+      this.list.html(App.Render("manage/views/lists/loading_page", 1, {
+        page: 1
+      }));
+      return this.pagination.loadPage(this.list.find(".loading-page"));
     };
 
     SearchResultsController.prototype._fetch = function(page, target) {
-      var callback;
-      callback = _.after(2, (function(_this) {
-        return function() {
-          return _this.render(target, _this.records[page], page, _this.additionalData);
-        };
-      })(this));
-      return this.fetch(page, target, callback).done((function(_this) {
+      return this.fetchRecords(page).then((function(_this) {
         return function(data, status, xhr) {
-          var datum, records;
+          var datum;
           _this.pagination.set(JSON.parse(xhr.getResponseHeader("X-Pagination")));
-          records = (function() {
+          _this.records[page] = (function() {
             var i, len, results;
             results = [];
             for (i = 0, len = data.length; i < len; i++) {
@@ -4807,20 +4905,29 @@
             }
             return results;
           }).call(_this);
-          _this.records[page] = records;
-          return callback();
+          _this.finished = data.length < _this.pagination.perPage;
+          return _this.fetchRelated(_this.records[page]);
+        };
+      })(this)).then((function(_this) {
+        return function() {
+          return _this.render(target, _this.records[page], page);
         };
       })(this));
     };
 
-    SearchResultsController.prototype.render = function(target, data, page, additionalData) {
+    SearchResultsController.prototype.fetchRelated = function() {
+      return $.when();
+    };
+
+    SearchResultsController.prototype.render = function(target, data, page) {
       if (page === 1 && ((data == null) || data.length === 0)) {
-        return target.html(App.Render("manage/views/lists/no_results"));
-      } else {
-        target.html(App.Render(this.templatePath, data, additionalData));
-        if (page === 1) {
-          return this.pagination.renderPlaceholders();
-        }
+        this.list.html(App.Render("manage/views/lists/no_results"));
+        return;
+      }
+      target.removeClass("loading-page");
+      target.html(App.Render(this.templatePath, data, this.additionalData));
+      if (!this.finished) {
+        return this.pagination.appendNextPage(this.list, page);
       }
     };
 
@@ -4844,8 +4951,8 @@
     function SearchResultsContractsController() {
       this.fetchReservations = bind(this.fetchReservations, this);
       this.fetchUsers = bind(this.fetchUsers, this);
-      this.fetchContracts = bind(this.fetchContracts, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
+      this.fetchRelated = bind(this.fetchRelated, this);
       SearchResultsContractsController.__super__.constructor.apply(this, arguments);
       new App.LinesCellTooltipController({
         el: this.el
@@ -4858,33 +4965,20 @@
       });
     }
 
-    SearchResultsContractsController.prototype.fetch = function(page, target, callback) {
-      return this.fetchContracts(page).done((function(_this) {
-        return function(data) {
-          var contracts, datum;
-          contracts = (function() {
-            var i, len, results;
-            results = [];
-            for (i = 0, len = data.length; i < len; i++) {
-              datum = data[i];
-              results.push(App.Contract.find(datum.id));
-            }
-            return results;
-          })();
-          return _this.fetchUsers(contracts).done(function() {
-            return _this.fetchReservations(contracts).done(function() {
-              return callback();
-            });
-          });
+    SearchResultsContractsController.prototype.fetchRelated = function(contracts) {
+      return this.fetchUsers(contracts).then((function(_this) {
+        return function() {
+          return _this.fetchReservations(contracts);
         };
       })(this));
     };
 
-    SearchResultsContractsController.prototype.fetchContracts = function(page) {
+    SearchResultsContractsController.prototype.fetchRecords = function(page) {
       return App.Contract.ajaxFetch({
         data: $.param({
           search_term: this.searchTerm,
           global_contracts_search: true,
+          disable_total_count: true,
           page: page,
           status: ["open", "closed"]
         })
@@ -4897,11 +4991,7 @@
         return r.user_id;
       }));
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App.User.ajaxFetch({
         data: $.param({
@@ -4932,11 +5022,7 @@
         return r.id;
       }));
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App.Reservation.ajaxFetch({
         data: $.param({
@@ -4960,8 +5046,8 @@
 
     function SearchResultsItemsController() {
       this.fetchModels = bind(this.fetchModels, this);
-      this.fetchItems = bind(this.fetchItems, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
+      this.fetchRelated = bind(this.fetchRelated, this);
       return SearchResultsItemsController.__super__.constructor.apply(this, arguments);
     }
 
@@ -4973,33 +5059,18 @@
 
     SearchResultsItemsController.prototype.type = "item";
 
-    SearchResultsItemsController.prototype.fetch = function(page, target, callback) {
-      return this.fetchItems(page).done((function(_this) {
-        return function(data) {
-          var datum, items;
-          items = (function() {
-            var j, len, results;
-            results = [];
-            for (j = 0, len = data.length; j < len; j++) {
-              datum = data[j];
-              results.push(App[this.model].find(datum.id));
-            }
-            return results;
-          }).call(_this);
-          return _this.fetchModels(items).done(function() {
-            return callback();
-          });
-        };
-      })(this));
+    SearchResultsItemsController.prototype.fetchRelated = function(items) {
+      return this.fetchModels(items);
     };
 
-    SearchResultsItemsController.prototype.fetchItems = function(page) {
+    SearchResultsItemsController.prototype.fetchRecords = function(page) {
       return App[this.model].ajaxFetch({
         data: $.param({
           search_term: this.searchTerm,
           type: this.type,
           page: page,
-          current_inventory_pool: false
+          current_inventory_pool: false,
+          disable_total_count: true
         })
       });
     };
@@ -5010,11 +5081,7 @@
         return i.model_id;
       }));
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App[this.dependingOnModel].ajaxFetch({
         data: $.param({
@@ -5068,40 +5135,25 @@
 
     function SearchResultsModelsController() {
       this.fetchAvailability = bind(this.fetchAvailability, this);
-      this.fetchModels = bind(this.fetchModels, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
+      this.fetchRelated = bind(this.fetchRelated, this);
       SearchResultsModelsController.__super__.constructor.apply(this, arguments);
       new App.TimeLineController({
         el: this.el
       });
     }
 
-    SearchResultsModelsController.prototype.fetch = function(page, target, callback) {
-      return this.fetchModels(page).done((function(_this) {
-        return function(data) {
-          var datum, models;
-          models = (function() {
-            var i, len, results;
-            results = [];
-            for (i = 0, len = data.length; i < len; i++) {
-              datum = data[i];
-              results.push(App[this.model].find(datum.id));
-            }
-            return results;
-          }).call(_this);
-          return _this.fetchAvailability(models).done(function() {
-            return callback();
-          });
-        };
-      })(this));
+    SearchResultsModelsController.prototype.fetchRelated = function(models) {
+      return this.fetchAvailability(models);
     };
 
-    SearchResultsModelsController.prototype.fetchModels = function(page) {
+    SearchResultsModelsController.prototype.fetchRecords = function(page) {
       return App[this.model].ajaxFetch({
         data: $.param({
           search_term: this.searchTerm,
           type: this.type,
-          page: page
+          page: page,
+          disable_total_count: true
         })
       });
     };
@@ -5112,11 +5164,7 @@
         return m.id;
       });
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App.Availability.ajaxFetch({
         url: App.Availability.url() + "/in_stock",
@@ -5144,37 +5192,19 @@
     SearchResultsOptionsController.prototype.templatePath = "manage/views/options/line";
 
     function SearchResultsOptionsController() {
-      this.fetchOptions = bind(this.fetchOptions, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
       SearchResultsOptionsController.__super__.constructor.apply(this, arguments);
       new App.TimeLineController({
         el: this.el
       });
     }
 
-    SearchResultsOptionsController.prototype.fetch = function(page, target, callback) {
-      return this.fetchOptions(page).done((function(_this) {
-        return function(data) {
-          var datum, options;
-          options = (function() {
-            var i, len, results;
-            results = [];
-            for (i = 0, len = data.length; i < len; i++) {
-              datum = data[i];
-              results.push(App.Option.find(datum.id));
-            }
-            return results;
-          })();
-          return callback();
-        };
-      })(this));
-    };
-
-    SearchResultsOptionsController.prototype.fetchOptions = function(page) {
+    SearchResultsOptionsController.prototype.fetchRecords = function(page) {
       return App.Option.ajaxFetch({
         data: $.param({
           search_term: this.searchTerm,
-          page: page
+          page: page,
+          disable_total_count: true
         })
       });
     };
@@ -5199,8 +5229,8 @@
     function SearchResultsOrdersController() {
       this.fetchReservations = bind(this.fetchReservations, this);
       this.fetchUsers = bind(this.fetchUsers, this);
-      this.fetchOrders = bind(this.fetchOrders, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
+      this.fetchRelated = bind(this.fetchRelated, this);
       SearchResultsOrdersController.__super__.constructor.apply(this, arguments);
       new App.LinesCellTooltipController({
         el: this.el
@@ -5218,33 +5248,20 @@
       });
     }
 
-    SearchResultsOrdersController.prototype.fetch = function(page, target, callback) {
-      return this.fetchOrders(page).done((function(_this) {
-        return function(data) {
-          var datum, orders;
-          orders = (function() {
-            var i, len, results;
-            results = [];
-            for (i = 0, len = data.length; i < len; i++) {
-              datum = data[i];
-              results.push(App.Order.find(datum.id));
-            }
-            return results;
-          })();
-          return _this.fetchUsers(orders).done(function() {
-            return _this.fetchReservations(orders).done(function() {
-              return callback();
-            });
-          });
+    SearchResultsOrdersController.prototype.fetchRelated = function(orders) {
+      return this.fetchUsers(orders).then((function(_this) {
+        return function() {
+          return _this.fetchReservations(orders);
         };
       })(this));
     };
 
-    SearchResultsOrdersController.prototype.fetchOrders = function(page) {
+    SearchResultsOrdersController.prototype.fetchRecords = function(page) {
       return App.Order.ajaxFetch({
         data: $.param({
           page: page,
           search_term: this.searchTerm,
+          disable_total_count: true,
           status: ["approved", "submitted", "rejected"]
         })
       });
@@ -5256,11 +5273,7 @@
         return r.user_id;
       }));
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App.User.ajaxFetch({
         data: $.param({
@@ -5290,11 +5303,7 @@
         return r.id;
       }));
       if (!ids.length) {
-        return {
-          done: function(c) {
-            return c();
-          }
-        };
+        return $.when();
       }
       return App.Reservation.ajaxFetch({
         data: $.param({
@@ -5343,27 +5352,19 @@
     SearchResultsUsersController.prototype.templatePath = "manage/views/users/search_result_line";
 
     function SearchResultsUsersController() {
-      this.fetchUsers = bind(this.fetchUsers, this);
-      this.fetch = bind(this.fetch, this);
+      this.fetchRecords = bind(this.fetchRecords, this);
       SearchResultsUsersController.__super__.constructor.apply(this, arguments);
       new App.UserCellTooltipController({
         el: this.el
       });
     }
 
-    SearchResultsUsersController.prototype.fetch = function(page, target, callback) {
-      return this.fetchUsers(page).done((function(_this) {
-        return function() {
-          return callback();
-        };
-      })(this));
-    };
-
-    SearchResultsUsersController.prototype.fetchUsers = function(page) {
+    SearchResultsUsersController.prototype.fetchRecords = function(page) {
       return App.User.ajaxFetch({
         data: $.param({
           search_term: this.searchTerm,
-          page: page
+          page: page,
+          disable_total_count: true
         })
       }).done((function(_this) {
         return function(data) {
@@ -5624,7 +5625,9 @@
       this.onSelectionChange = bind(this.onSelectionChange, this);
       this.getSelectedReservations = bind(this.getSelectedReservations, this);
       this.delegateEvents = bind(this.delegateEvents, this);
+      this.applyAlternativePickupLocationsUi = bind(this.applyAlternativePickupLocationsUi, this);
       HandOverController.__super__.constructor.apply(this, arguments);
+      this.applyAlternativePickupLocationsUi();
       this.lineSelection = new App.LineSelectionController({
         el: this.el,
         markVisitLinesController: new App.MarkVisitLinesController({
@@ -5636,6 +5639,9 @@
           return _this.onSelectionChange(_this.getSelectedReservations());
         };
       })(this));
+      this.courierController = new App.ReservationsCourierController({
+        el: this.el
+      });
       this.fetchFunctionsSetup({
         "Model": "Item",
         "Software": "License"
@@ -5670,6 +5676,17 @@
         el: this.el
       });
     }
+
+    HandOverController.prototype.applyAlternativePickupLocationsUi = function() {
+      var enabled, ref;
+      enabled = !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0);
+      this.el.toggleClass("with-alternative-pickup-locations", enabled);
+      if (enabled) {
+        return this.el.attr("data-alternative-pickup-locations", true);
+      } else {
+        return this.el.removeAttr("data-alternative-pickup-locations");
+      }
+    };
 
     HandOverController.prototype.delegateEvents = function() {
       HandOverController.__super__.delegateEvents.apply(this, arguments);
@@ -5816,11 +5833,15 @@
     };
 
     HandOverController.prototype.render = function(renderAvailability) {
+      var ref;
       this.reservationsContainer.html(App.Render("manage/views/reservations/grouped_lines_with_action_date", App.Modules.HasLines.groupByDateRange(this.getLines(), false, "start_date"), {
         linePartial: "manage/views/reservations/hand_over_line",
-        renderAvailability: renderAvailability
+        renderAvailability: renderAvailability,
+        showCourierSelectAll: !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0),
+        canToggleCourier: App.AccessRight.atLeastRole(App.User.current.role, "lending_manager")
       }));
-      return this.lineSelection.restore();
+      this.lineSelection.restore();
+      return this.courierController.syncHeaders();
     };
 
     HandOverController.prototype.handOver = function() {
@@ -7358,7 +7379,8 @@
             field: field,
             itemData: this.itemData,
             writeable: this.writeable,
-            hideable: this.hideable
+            hideable: this.hideable,
+            forPackage: this.forPackage
           }));
         }
         target = this.formLeftSide.find("[data-type='field']").length <= this.formRightSide.find("[data-type='field']").length ? this.formLeftSide : this.formRightSide;
@@ -9323,7 +9345,7 @@
         async: true,
         callback: this.orderRejected
       });
-      this.pagination = new App.OrdersPaginationController({
+      this.pagination = new App.OnDemandPaginationController({
         el: this.list,
         fetch: this.fetch
       });
@@ -9352,21 +9374,26 @@
     OrdersIndexController.prototype.reset = function() {
       this.orders = {};
       this.finished = false;
-      this.list.html(App.Render("manage/views/lists/loading"));
-      this.fetch(1, this.list);
-      return this.pagination.page = 1;
+      this.list.html(App.Render("manage/views/lists/loading_page", 1, {
+        page: 1
+      }));
+      return this.pagination.loadPage(this.list.find(".loading-page"));
     };
 
     OrdersIndexController.prototype.fetch = function(page, target) {
-      return this.fetchOrders(page).done((function(_this) {
+      return this.fetchOrders(page).then((function(_this) {
         return function() {
-          return _this.fetchUsers(page).done(function() {
-            return _this.fetchReservations(page, function() {
-              if (_this.orders[page]) {
-                return _this.render(target, _this.orders[page], page);
-              }
-            });
-          });
+          return _this.fetchUsers(page);
+        };
+      })(this)).then((function(_this) {
+        return function() {
+          return _this.fetchReservations(page);
+        };
+      })(this)).then((function(_this) {
+        return function() {
+          if (_this.orders[page]) {
+            return _this.render(target, _this.orders[page], page);
+          }
         };
       })(this));
     };
@@ -9396,9 +9423,7 @@
         return function(data, status, xhr) {
           var datum, orders;
           _this.pagination.set(JSON.parse(xhr.getResponseHeader("X-Pagination")));
-          if (data.length === 0) {
-            _this.finished = true;
-          }
+          _this.finished = data.length < _this.pagination.perPage;
           orders = (function() {
             var i, len, results;
             results = [];
@@ -9413,24 +9438,22 @@
       })(this));
     };
 
-    OrdersIndexController.prototype.fetchReservations = function(page, callback) {
-      var done, ids;
+    OrdersIndexController.prototype.fetchReservations = function(page) {
+      var ids, requests;
       ids = _.map(this.orders[page], function(o) {
         return o.id;
       });
-      if (!ids.length) {
-        callback();
-      }
-      done = _.after(Math.ceil(ids.length / 50), callback);
-      return _(ids).each_slice(50, (function(_this) {
+      requests = [];
+      _(ids).each_slice(50, (function(_this) {
         return function(slice) {
-          return App.Reservation.ajaxFetch({
+          return requests.push(App.Reservation.ajaxFetch({
             data: $.param({
               order_ids: slice
             })
-          }).done(done);
+          }));
         };
       })(this));
+      return $.when.apply($, requests);
     };
 
     OrdersIndexController.prototype.fetchUsers = function(page) {
@@ -9441,13 +9464,7 @@
         return App.User.exists(id) == null;
       });
       if (!ids.length) {
-        return {
-          done: (function(_this) {
-            return function(c) {
-              return c();
-            };
-          })(this)
-        };
+        return $.when();
       }
       return App.User.ajaxFetch({
         data: $.param({
@@ -9472,17 +9489,13 @@
     };
 
     OrdersIndexController.prototype.render = function(target, data, page) {
-      var nextPage;
       target.removeClass('loading-page');
       target.html(App.Render("manage/views/orders/line", data, {
         accessRight: App.AccessRight,
         currentUserRole: App.User.current.role
       }));
-      if (!this.finished && $('.loading-page').length === 0) {
-        nextPage = page + 1;
-        return this.list.append(App.Render("manage/views/lists/loading_page", nextPage, {
-          page: nextPage
-        }));
+      if (!this.finished) {
+        return this.pagination.appendNextPage(this.list, page);
       }
     };
 
@@ -9622,6 +9635,7 @@
       this.store = bind(this.store, this);
       this.valid = bind(this.valid, this);
       this.validationAlerts = bind(this.validationAlerts, this);
+      this.startDateTooSoonForPickupLocation = bind(this.startDateTooSoonForPickupLocation, this);
       this.getSelectedInventoryPool = bind(this.getSelectedInventoryPool, this);
       this.calendarRendered = bind(this.calendarRendered, this);
       this.setupBookingCalendar = bind(this.setupBookingCalendar, this);
@@ -9827,6 +9841,21 @@
       return App.InventoryPool.current;
     };
 
+    ManageBookingCalendarDialogController.prototype.startDateTooSoonForPickupLocation = function() {
+      var advanceDays, ip;
+      if (this.startDateDisabled) {
+        return false;
+      }
+      if (!_.any(this.reservations, function(r) {
+        return r.pickup_location_id;
+      })) {
+        return false;
+      }
+      ip = this.getSelectedInventoryPool();
+      advanceDays = Math.max(ip.borrow_reservation_advance_days || 0, ip.transfer_buffer_before_pick_up || 0);
+      return this.getStartDate().isBefore(ip.earliestPossiblePickupDate(advanceDays), 'day');
+    };
+
     ManageBookingCalendarDialogController.prototype.validationAlerts = function() {
       var errors, ip;
       ip = this.getSelectedInventoryPool();
@@ -9842,6 +9871,9 @@
       }
       if (ip.isClosedOn(this.getEndDate())) {
         errors.push(_jed("Inventory pool is closed on end date"));
+      }
+      if (this.startDateTooSoonForPickupLocation()) {
+        errors.push(_jed("Start date is too soon for the pickup location's transfer buffer"));
       }
       if (errors.length) {
         return this.showError(errors.join(", "));
@@ -10793,6 +10825,317 @@
     return ReservationsChangeController;
 
   })(window.App.ManageBookingCalendarDialogController);
+
+}).call(this);
+(function() {
+  var bind = function(fn, me){ return function(){ return fn.apply(me, arguments); }; },
+    extend = function(child, parent) { for (var key in parent) { if (hasProp.call(parent, key)) child[key] = parent[key]; } function ctor() { this.constructor = child; } ctor.prototype = parent.prototype; child.prototype = new ctor(); child.__super__ = parent.prototype; return child; },
+    hasProp = {}.hasOwnProperty,
+    indexOf = [].indexOf || function(item) { for (var i = 0, l = this.length; i < l; i++) { if (i in this && this[i] === item) return i; } return -1; };
+
+  window.App.ReservationsCourierController = (function(superClass) {
+    extend(ReservationsCourierController, superClass);
+
+    ReservationsCourierController.prototype.events = {
+      "change [data-toggle-courier-to-pickup]": "toggleToPickup",
+      "change [data-toggle-courier-to-main]": "toggleToMain",
+      "change [data-select-courier-lines]": "toggleGroup",
+      "click [data-toggle-courier-to-pickup]": "stopPropagation",
+      "click [data-toggle-courier-to-main]": "stopPropagation",
+      "click [data-select-courier-lines]": "stopPropagation"
+    };
+
+    function ReservationsCourierController() {
+      this.supportsCourier = bind(this.supportsCourier, this);
+      this.syncHeaderFor = bind(this.syncHeaderFor, this);
+      this.syncLineCheckboxesFromModels = bind(this.syncLineCheckboxesFromModels, this);
+      this.syncHeaders = bind(this.syncHeaders, this);
+      this.selectorFor = bind(this.selectorFor, this);
+      this.courierInputs = bind(this.courierInputs, this);
+      this.groupCourierLines = bind(this.groupCourierLines, this);
+      this.syncCourierCheckboxes = bind(this.syncCourierCheckboxes, this);
+      this.toggleGroup = bind(this.toggleGroup, this);
+      this.toggleCurrent = bind(this.toggleCurrent, this);
+      this.toggleToMain = bind(this.toggleToMain, this);
+      this.toggleToPickup = bind(this.toggleToPickup, this);
+      this.stopPropagation = bind(this.stopPropagation, this);
+      ReservationsCourierController.__super__.constructor.apply(this, arguments);
+      this.syncHeaders();
+    }
+
+    ReservationsCourierController.prototype.stopPropagation = function(e) {
+      return e.stopPropagation();
+    };
+
+    ReservationsCourierController.prototype.toggleToPickup = function(e) {
+      return this.toggleCurrent(e, "to_pickup");
+    };
+
+    ReservationsCourierController.prototype.toggleToMain = function(e) {
+      return this.toggleCurrent(e, "to_main");
+    };
+
+    ReservationsCourierController.prototype.toggleCurrent = function(e, direction) {
+      var currentId, handed, line;
+      e.stopPropagation();
+      if (e.currentTarget.disabled) {
+        return;
+      }
+      handed = e.currentTarget.checked;
+      currentId = $(e.currentTarget).closest("[data-id]").data("id");
+      line = App.Reservation.find(currentId);
+      if (!((line != null) && this.supportsCourier(line, direction))) {
+        return;
+      }
+      return line.toggleCourier(direction, handed, {
+        onError: (function(_this) {
+          return function() {
+            $(e.currentTarget).prop("checked", !handed);
+            return _this.syncHeaders();
+          };
+        })(this),
+        onSuccess: (function(_this) {
+          return function() {
+            _this.syncCourierCheckboxes([line], direction, handed);
+            return _this.syncHeaders();
+          };
+        })(this)
+      });
+    };
+
+    ReservationsCourierController.prototype.toggleGroup = function(e) {
+      var changing, container, direction, failed, handed, i, j, k, len, len1, line, lines, pending, previous, previousChanging, ref, results;
+      e.stopPropagation();
+      if (e.currentTarget.disabled) {
+        return;
+      }
+      container = $(e.currentTarget).closest("[data-selected-lines-container]");
+      handed = e.currentTarget.checked;
+      ref = this.groupCourierLines(container), direction = ref.direction, lines = ref.lines;
+      if (!lines.length) {
+        return;
+      }
+      previous = (function() {
+        var j, len, results;
+        results = [];
+        for (j = 0, len = lines.length; j < len; j++) {
+          line = lines[j];
+          if (direction === "to_pickup") {
+            results.push(line.handedToCourierForPickup());
+          } else {
+            results.push(line.handedToCourierForReturn());
+          }
+        }
+        return results;
+      })();
+      changing = [];
+      previousChanging = [];
+      for (i = j = 0, len = lines.length; j < len; i = ++j) {
+        line = lines[i];
+        if (previous[i] !== handed) {
+          changing.push(line);
+          previousChanging.push(previous[i]);
+        }
+      }
+      if (!changing.length) {
+        return this.syncHeaders();
+      }
+      this.syncCourierCheckboxes(changing, direction, handed);
+      if (changing.length === 1) {
+        changing[0].toggleCourier(direction, handed, {
+          onError: (function(_this) {
+            return function() {
+              _this.syncCourierCheckboxes(changing, direction, previousChanging[0]);
+              return _this.syncHeaders();
+            };
+          })(this),
+          onSuccess: (function(_this) {
+            return function() {
+              _this.syncCourierCheckboxes(changing, direction, handed);
+              return _this.syncHeaders();
+            };
+          })(this)
+        });
+        return;
+      }
+      pending = changing.length;
+      failed = [];
+      results = [];
+      for (i = k = 0, len1 = changing.length; k < len1; i = ++k) {
+        line = changing[i];
+        results.push((function(_this) {
+          return function(line, i) {
+            return line.toggleCourier(direction, handed, {
+              silent: true
+            }).fail(function() {
+              failed.push(line);
+              return _this.syncCourierCheckboxes([line], direction, previousChanging[i]);
+            }).always(function() {
+              var l, succeeded;
+              pending -= 1;
+              if (pending === 0) {
+                succeeded = (function() {
+                  var len2, m, results1;
+                  results1 = [];
+                  for (m = 0, len2 = changing.length; m < len2; m++) {
+                    l = changing[m];
+                    if (indexOf.call(failed, l) < 0) {
+                      results1.push(l);
+                    }
+                  }
+                  return results1;
+                })();
+                if (succeeded.length) {
+                  _this.syncCourierCheckboxes(succeeded, direction, handed);
+                }
+                return _this.syncHeaders();
+              }
+            });
+          };
+        })(this)(line, i));
+      }
+      return results;
+    };
+
+    ReservationsCourierController.prototype.syncCourierCheckboxes = function(lines, direction, handed) {
+      var j, len, line, results, selector;
+      selector = this.selectorFor(direction);
+      results = [];
+      for (j = 0, len = lines.length; j < len; j++) {
+        line = lines[j];
+        results.push(this.el.find("[data-id='" + line.id + "'] " + selector).prop("checked", handed));
+      }
+      return results;
+    };
+
+    ReservationsCourierController.prototype.groupCourierLines = function(container) {
+      var direction, id, ids, input, inputs, line, lines, ref;
+      ref = this.courierInputs(container), direction = ref.direction, inputs = ref.inputs;
+      ids = (function() {
+        var j, len, results;
+        results = [];
+        for (j = 0, len = inputs.length; j < len; j++) {
+          input = inputs[j];
+          results.push($(input).closest("[data-id]").data("id"));
+        }
+        return results;
+      })();
+      lines = (function() {
+        var j, len, results;
+        results = [];
+        for (j = 0, len = ids.length; j < len; j++) {
+          id = ids[j];
+          results.push(App.Reservation.find(id));
+        }
+        return results;
+      })();
+      lines = (function() {
+        var j, len, results;
+        results = [];
+        for (j = 0, len = lines.length; j < len; j++) {
+          line = lines[j];
+          if ((line != null) && this.supportsCourier(line, direction)) {
+            results.push(line);
+          }
+        }
+        return results;
+      }).call(this);
+      return {
+        direction: direction,
+        lines: lines
+      };
+    };
+
+    ReservationsCourierController.prototype.courierInputs = function(container) {
+      var pickup;
+      pickup = container.find("[data-toggle-courier-to-pickup]");
+      if (pickup.length) {
+        return {
+          direction: "to_pickup",
+          inputs: pickup
+        };
+      }
+      return {
+        direction: "to_main",
+        inputs: container.find("[data-toggle-courier-to-main]")
+      };
+    };
+
+    ReservationsCourierController.prototype.selectorFor = function(direction) {
+      if (direction === "to_pickup") {
+        return "[data-toggle-courier-to-pickup]";
+      } else {
+        return "[data-toggle-courier-to-main]";
+      }
+    };
+
+    ReservationsCourierController.prototype.syncHeaders = function() {
+      this.syncLineCheckboxesFromModels();
+      return this.el.find("[data-selected-lines-container]").each((function(_this) {
+        return function(i, el) {
+          return _this.syncHeaderFor($(el));
+        };
+      })(this));
+    };
+
+    ReservationsCourierController.prototype.syncLineCheckboxesFromModels = function() {
+      return this.el.find("[data-toggle-courier-to-pickup], [data-toggle-courier-to-main]").each((function(_this) {
+        return function(i, el) {
+          var $el, line;
+          $el = $(el);
+          line = App.Reservation.find($el.closest("[data-id]").data("id"));
+          if (line == null) {
+            return;
+          }
+          if ($el.is("[data-toggle-courier-to-pickup]")) {
+            return $el.prop("checked", line.handedToCourierForPickup());
+          } else {
+            return $el.prop("checked", line.handedToCourierForReturn());
+          }
+        };
+      })(this));
+    };
+
+    ReservationsCourierController.prototype.syncHeaderFor = function(container) {
+      var checkbox, header, headerOffset, inputs, inset, label, labelOffset, target, targetOffset;
+      label = container.find("[data-courier-select-all]");
+      if (!label.length) {
+        return;
+      }
+      inputs = container.find("[data-toggle-courier-to-pickup], [data-toggle-courier-to-main]");
+      label.toggleClass("is-empty", inputs.length === 0);
+      if (!inputs.length) {
+        return;
+      }
+      checkbox = label.find("[data-select-courier-lines]");
+      checkbox.prop("checked", inputs.filter(":not(:checked)").length === 0);
+      target = inputs.filter(":visible").first();
+      if (!target.length) {
+        target = inputs.first();
+      }
+      header = label.closest(".grouped-lines-header");
+      labelOffset = label.offset();
+      targetOffset = target.offset();
+      headerOffset = header.offset();
+      if (!((labelOffset != null) && (targetOffset != null) && (headerOffset != null))) {
+        return;
+      }
+      label.css("left", 0);
+      inset = checkbox.offset().left - label.offset().left;
+      return label.css("left", targetOffset.left - headerOffset.left - inset);
+    };
+
+    ReservationsCourierController.prototype.supportsCourier = function(line, direction) {
+      if (direction === "to_pickup") {
+        return line.showsHandedToCourierForPickup();
+      } else {
+        return line.showsHandedToCourierForReturn();
+      }
+    };
+
+    return ReservationsCourierController;
+
+  })(Spine.Controller);
 
 }).call(this);
 (function() {
@@ -12043,31 +12386,77 @@
     extend = function(child, parent) { for (var key in parent) { if (hasProp.call(parent, key)) child[key] = parent[key]; } function ctor() { this.constructor = child; } ctor.prototype = parent.prototype; child.prototype = new ctor(); child.__super__ = parent.prototype; return child; },
     hasProp = {}.hasOwnProperty;
 
-  window.App.OrdersPaginationController = (function(superClass) {
-    extend(OrdersPaginationController, superClass);
+  window.App.OnDemandPaginationController = (function(superClass) {
+    extend(OnDemandPaginationController, superClass);
 
-    function OrdersPaginationController() {
+    function OnDemandPaginationController() {
+      this.appendNextPage = bind(this.appendNextPage, this);
+      this.showPageError = bind(this.showPageError, this);
+      this.restoreSpinner = bind(this.restoreSpinner, this);
+      this.loadPage = bind(this.loadPage, this);
+      this.retry = bind(this.retry, this);
       this.inview = bind(this.inview, this);
       this.set = bind(this.set, this);
-      return OrdersPaginationController.__super__.constructor.apply(this, arguments);
+      return OnDemandPaginationController.__super__.constructor.apply(this, arguments);
     }
 
-    OrdersPaginationController.prototype.events = {
-      "inview .page:not(.fetched)": "inview"
+    OnDemandPaginationController.prototype.events = {
+      "inview .page:not(.fetched)": "inview",
+      "click .page-load-retry": "retry"
     };
 
-    OrdersPaginationController.prototype.set = function(data) {
+    OnDemandPaginationController.prototype.set = function(data) {
       return this.perPage = data.per_page;
     };
 
-    OrdersPaginationController.prototype.inview = function(e) {
-      var target;
-      target = $(e.currentTarget);
-      target.addClass("fetched");
-      return this.fetch(target.data("page"), target);
+    OnDemandPaginationController.prototype.inview = function(e) {
+      return this.loadPage($(e.currentTarget));
     };
 
-    return OrdersPaginationController;
+    OnDemandPaginationController.prototype.retry = function(e) {
+      e.preventDefault();
+      return this.loadPage($(e.currentTarget).closest(".loading-page"));
+    };
+
+    OnDemandPaginationController.prototype.loadPage = function(target) {
+      var request;
+      this.restoreSpinner(target);
+      target.addClass("fetched");
+      request = this.fetch(target.data("page"), target);
+      if (request != null ? request.fail : void 0) {
+        return request.fail((function(_this) {
+          return function() {
+            return _this.showPageError(target);
+          };
+        })(this));
+      }
+    };
+
+    OnDemandPaginationController.prototype.restoreSpinner = function(target) {
+      var html, page;
+      page = target.data("page");
+      html = App.Render("manage/views/lists/loading_page", page, {
+        page: page
+      });
+      return target.html($(html).html());
+    };
+
+    OnDemandPaginationController.prototype.showPageError = function(target) {
+      return target.html(App.Render("manage/views/lists/page_load_error"));
+    };
+
+    OnDemandPaginationController.prototype.appendNextPage = function(list, page) {
+      var nextPage;
+      if (this.el.find(".loading-page").length) {
+        return;
+      }
+      nextPage = page + 1;
+      return list.append(App.Render("manage/views/lists/loading_page", nextPage, {
+        page: nextPage
+      }));
+    };
+
+    return OnDemandPaginationController;
 
   })(Spine.Controller);
 
@@ -12484,7 +12873,9 @@
       this.getLines = bind(this.getLines, this);
       this.fetchAvailability = bind(this.fetchAvailability, this);
       this.delegateEvents = bind(this.delegateEvents, this);
+      this.applyAlternativePickupLocationsUi = bind(this.applyAlternativePickupLocationsUi, this);
       TakeBackController.__super__.constructor.apply(this, arguments);
+      this.applyAlternativePickupLocationsUi();
       App.TakeBackController.readyForTakeBack = [];
       this.lineSelection = new App.LineSelectionController({
         el: this.el,
@@ -12493,6 +12884,9 @@
         })
       });
       this.returnedQuantitiesController = new App.ReturnedQuantityController({
+        el: this.el
+      });
+      this.courierController = new App.ReservationsCourierController({
         el: this.el
       });
       if (this.getLines().length) {
@@ -12514,6 +12908,17 @@
         el: this.el
       });
     }
+
+    TakeBackController.prototype.applyAlternativePickupLocationsUi = function() {
+      var enabled, ref;
+      enabled = !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0);
+      this.el.toggleClass("with-alternative-pickup-locations", enabled);
+      if (enabled) {
+        return this.el.attr("data-alternative-pickup-locations", true);
+      } else {
+        return this.el.removeAttr("data-alternative-pickup-locations");
+      }
+    };
 
     TakeBackController.prototype.delegateEvents = function() {
       TakeBackController.__super__.delegateEvents.apply(this, arguments);
@@ -12560,12 +12965,16 @@
     };
 
     TakeBackController.prototype.render = function(renderAvailability) {
+      var ref;
       this.reservationsContainer.html(App.Render("manage/views/reservations/grouped_lines_with_action_date", App.Modules.HasLines.groupByDateRange(this.getLines(), false, "end_date"), {
         linePartial: "manage/views/reservations/take_back_line",
-        renderAvailability: renderAvailability
+        renderAvailability: renderAvailability,
+        showCourierSelectAll: !!((ref = App.InventoryPool.current) != null ? ref.enable_alternative_pickup_locations : void 0),
+        canToggleCourier: App.AccessRight.atLeastRole(App.User.current.role, "lending_manager")
       }));
       this.returnedQuantitiesController.restore();
-      return this.lineSelection.restore();
+      this.lineSelection.restore();
+      return this.courierController.syncHeaders();
     };
 
     TakeBackController.prototype.takeBack = function() {
@@ -13270,7 +13679,7 @@
 (function($) {$.views.templates("manage/views/availabilities/loaded", "<div class=\'emboss padding-inset-s\'>\n  <p class=\'paragraph-s\'>\n    <i class=\'fa fa-check margin-right-m\'><\/i>\n    {{jed \"Availability loaded\"/}}\n  <\/p>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/availabilities/loading", "<div class=\'emboss blue padding-inset-s\'>\n  <p class=\'paragraph-s\'>\n    <img class=\'margin-right-s max-width-micro\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n    <strong>{{jed \"Loading availability\"/}}<\/strong>\n  <\/p>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/booking_calendar/calendar_dialog", "<div class=\'modal fade ui-modal medium\' role=\'dialog\' tabindex=\'-1\'>\n  <div class=\'modal-header row\'>\n    <div class=\'col3of5\'>\n      <h2 class=\'headline-l\'>{{jed \"Edit reservation\"/}}<\/h2>\n      <h3 class=\'headline-m\'>\n        {{>user.firstname}}\n        {{>user.lastname}}\n      <\/h3>\n    <\/div>\n    <div class=\'col2of5 text-align-right\'>\n      <div class=\'modal-close\'>{{jed \"Cancel\"/}}<\/div>\n      <button class=\'button green\' disabled=\'disabled\' id=\'submit-booking-calendar\'>{{jed \"Save\"/}}<\/button>\n    <\/div>\n  <\/div>\n  <div id=\'booking-calendar-errors\'><\/div>\n  <div class=\'modal-body\'>\n    <form class=\'padding-inset-m\'>\n      <div class=\'hidden\' id=\'booking-calendar-controls\'>\n        <div class=\'col5of8 float-right\'>\n          <div class=\'row grey padding-bottom-xxs\'>\n            <div class=\'col1of2\'>\n              <div class=\'col1of2 padding-right-xs text-align-left\'>\n                <div class=\'row {{if ~startDateDisabled}} hidden{{/if}}\'>\n                  <span>{{jed \"Start date\"/}}<\/span>\n                  <a class=\'grey fa fa-eye position-absolute-right padding-right-xxs\' id=\'jump-to-start-date\'><\/a>\n                <\/div>\n              <\/div>\n              <div class=\'col1of2 padding-right-xs text-align-left\'>\n                <div class=\'row\'>\n                  <span>{{jed \"End date\"/}}<\/span>\n                  <a class=\'grey fa fa-eye position-absolute-right padding-right-xxs\' id=\'jump-to-end-date\'><\/a>\n                <\/div>\n              <\/div>\n            <\/div>\n            <div class=\'col1of2\'>\n              <div class=\'col2of8 text-align-left\'>{{jed \"Quantity\"/}}<\/div>\n              <div class=\'col6of8 padding-left-xs text-align-left\'>{{jed \"Availability\"/}}<\/div>\n            <\/div>\n          <\/div>\n          <div class=\'row\'>\n            <div class=\'col1of2\'>\n              <div class=\'col1of2 padding-right-xs\'>\n                <div class=\'row {{if ~startDateDisabled}} hidden{{/if}}\'>\n                  <input autocomplete=\'off\' id=\'booking-calendar-start-date\' type=\'text\'>\n                <\/div>\n              <\/div>\n              <div class=\'col1of2 padding-right-xs\'>\n                <input autocomplete=\'off\' id=\'booking-calendar-end-date\' type=\'text\'>\n              <\/div>\n            <\/div>\n            <div class=\'col1of2\'>\n              <div class=\'col2of8\'>\n                {{if ~quantityDisabled}}\n                <input autocomplete=\'off\' class=\'text-align-center\' disabled=\'disabled\' id=\'booking-calendar-quantity\' type=\'text\' value=\'1\'>\n                {{else}}\n                <input autocomplete=\'off\' class=\'text-align-center\' id=\'booking-calendar-quantity\' type=\'text\' value=\'1\'>\n                {{/if}}\n              <\/div>\n              <div class=\'col6of8 padding-left-xs\'>\n                <select class=\'width-full\' id=\'booking-calendar-partitions\'><\/select>\n              <\/div>\n            <\/div>\n          <\/div>\n        <\/div>\n      <\/div>\n      <div class=\'booking-calendar padding-top-xs\' id=\'booking-calendar\'><\/div>\n      <img class=\'loading margin-horziontal-auto margin-vertical-xl\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n    <\/form>\n    <div id=\'booking-calendar-lines\'>\n      <div class=\'list-of-lines separated-top\'><\/div>\n    <\/div>\n  <\/div>\n  <div class=\'modal-footer\'><\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/booking_calendar/line", "<div class=\'line row\'>\n  {{if model().availability}}\n  <div class=\'line-info{{if model().availability().withoutLines([#view.data]).maxAvailableForGroups(~start_date, ~end_date, ~groupIds) < (~quantity||quantity)}} red{{/if}}\'><\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span>\n      {{if ~quantity}}\n      {{>~quantity}}\n      {{else subreservations}}\n      {{sum subreservations \"quantity\"/}}\n      {{else}}\n      {{>quantity}}\n      {{/if}}\n    <\/span>\n    {{if model().availability}}\n    <span class=\'grey-text\'>\n      /\n      {{>effectiveAvailableForUser()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col5of10 line-col text-align-left\'>\n    <strong>{{>model().name()}}<\/strong>\n  <\/div>\n  <div class=\'col4of10 line-col\'>\n    {{if model().availability}}\n    {{for model().availability().withoutLines([#view.data]).unavailableRanges((~quantity||quantity), ~groupIds, ~start_date, ~end_date)}}\n    <strong class=\'darkred-text\'>{{date startDate/}}-{{date endDate/}}<\/strong>\n    {{/for}}\n    {{/if}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/booking_calendar/line", "<div class=\'line row\'>\n  {{if model().availability}}\n  <div class=\'line-info{{if model().availability().withoutLines([#view.data]).maxAvailableForGroups(~start_date, ~end_date, ~groupIds) < (~quantity||quantity)}} red{{/if}}\'><\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span>\n      {{if ~quantity}}\n      {{>~quantity}}\n      {{else subreservations}}\n      {{sum subreservations \"quantity\"/}}\n      {{else}}\n      {{>quantity}}\n      {{/if}}\n    <\/span>\n    {{if model().availability}}\n    <span class=\'grey-text\'>\n      /\n      {{>effectiveAvailableForUser()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col5of10 line-col text-align-left\'>\n    <strong>{{>model().name()}}<\/strong>\n    {{if showsPickupLocation()}}\n    <br>\n    <span class=\'orange-text\' data-pickup-location>\n      {{jed \"Pickup location\"/}}: {{>pickupLocationName()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col4of10 line-col\'>\n    {{if model().availability}}\n    {{for model().availability().withoutLines([#view.data]).unavailableRanges((~quantity||quantity), ~groupIds, ~start_date, ~end_date)}}\n    <strong class=\'darkred-text\'>{{date startDate/}}-{{date endDate/}}<\/strong>\n    {{/for}}\n    {{/if}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/booking_calendar/partitions", "<option data-value=\'[{{>user}}]\'>{{jed \"Borrower\"/}}<\/option>\n{{if userGroups.length}}\n<optgroup label=\'{{jed \'Entitlement-Groups of this customer\'/}}\'>\n  {{for userGroups}}\n  <option data-value=\'[{{>id}}]\'>{{>name}}<\/option>\n  {{/for}}\n<\/optgroup>\n{{/if}}\n{{if otherGroups.length}}\n<optgroup label=\'{{jed \'Other entitlement-groups\'/}}\'>\n  {{for otherGroups}}\n  <option data-value=\'[{{>id}}]\'>{{>name}}<\/option>\n  {{/for}}\n<\/optgroup>\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/categories/filter_list_current", "<a class=\'emboss links black row focus-hover-thin font-size-m padding-horizontal-s padding-vertical-xs round-border-on-hover\' data-id=\'{{>id}}\' data-type=\'category-current\'>\n  <i class=\'arrow left\'><\/i>\n  {{>name}}\n<\/a>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/categories/filter_list_entry", "<a class=\'links black row focus-hover-thin font-size-m padding-horizontal-s padding-vertical-xs round-border-on-hover\' data-id=\'{{>id}}\' data-type=\'category-filter\'>\n  {{>name}}\n<\/a>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
@@ -13299,7 +13708,7 @@
 (function($) {$.views.templates("manage/views/inventory_pools/daily/workload", "<div class=\'row margin-top-l padding-bottom-m\'>\n  <div class=\'text-align-right margin-right-m\'>\n    <span class=\'badge medium padding-inset-xs text-shadow\' style=\'background-color: #999999\'>{{jed \"Take Backs\"/}}<\/span>\n    <span class=\'badge medium padding-inset-xs text-shadow\' style=\'background-color: #cccccc\'>{{jed \"Hand Overs\"/}}<\/span>\n  <\/div>\n<\/div>\n<div class=\'bar-chart\'><\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/inventory_pools/latest_reminder/tooltip", "<div class=\'row width-l\'>\n  <div class=\'paragraph-s\'>\n    <strong>{{dateAndTime created_at/}}<\/strong>\n    {{>title}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/items/autocomplete_element", "<li class=\'separated-bottom exclude-last-child width-xxl\'>\n  <a class=\'row{{if hasProblems()}} light-red{{/if}}\' title=\'{{>inventory_code}}{{if location}} {{>location}}{{/if}}\'>\n    <div class=\'col1of4 text-ellipsis\'>\n      <strong>{{>inventory_code}}<\/strong>\n    <\/div>\n    {{if type == \'Item\'}}\n    <div class=\'col3of4 text-ellipsis\'>\n      {{>location}}\n    <\/div>\n    {{else}}\n    <div class=\'col3of4\'>\n      <strong>{{>serial_number}}<\/strong>\n    <\/div>\n    {{/if}}\n  <\/a>\n<\/li>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/items/field", "<div id=\'{{>~field.id}}\'>\n  <div class=\'{{if ~fieldColor}}{{>~fieldColor}} {{/if}} field row emboss padding-inset-xs margin-vertical-xxs margin-right-xs\' data-editable=\'{{>~field.isEditable(~itemData)}}\' data-id=\'{{>~field.id}}\' data-required=\'{{>~field.required}}\' data-type=\'field\'>\n    <div class=\'row\'>\n      <div class=\'col1of2 padding-vertical-xs\' data-type=\'key\'>\n        {{if !~field.visibility_dependency_field_id && (~removeable || (~hideable && !~field.required) )}}\n        <a class=\'font-size-m link grey padding-inset-xs\' data-placement=\'top\' data-toggle=\'tooltip\' data-type=\'remove-field\' title=\'{{jed \'Hide this field from all item forms\'/}}\'>\n          <i class=\'fa fa-times-circle\'><\/i>\n        <\/a>\n        {{/if}}\n        <strong class=\'font-size-m inline-block\'>\n          {{>~field.getLabel()}}\n          {{if ~field.required}}*{{/if}}\n        <\/strong>\n      <\/div>\n      <div class=\'col1of2\' data-type=\'value\'>\n        {{if (~writeable && !~itemData) || (~writeable && ~field.isEditable(~itemData))}}\n        {{include tmpl=\"manage/views/items/fields/writeable/\"+~field.type/}}\n        {{else}}\n        <div class=\'padding-vertical-xs font-size-m\' data-value=\'{{>~field.getValue(~itemData, ~field.attribute)}}\'>\n          {{include tmpl=\"manage/views/items/fields/readonly/\"+~field.type/}}\n        <\/div>\n        {{/if}}\n      <\/div>\n    <\/div>\n    {{if ~field.id == \'inventory_code\' && ~itemData && !~itemData.created_at}}\n    <div class=\'row text-align-right\' id=\'switch\'>\n      <button class=\'button small green\' data-inventory_code=\'{{>~itemData.inventory_code}}\'>\n        {{jed \'last used +1\'/}}\n      <\/button>\n      <button class=\'button small white\' data-inventory_code=\'{{>~itemData.lowest_proposed_inventory_code}}\'>\n        {{jed \'fill up gaps\'/}}\n      <\/button>\n      <button class=\'button small white\' data-inventory_code=\'{{>~itemData.highest_proposed_inventory_code}}\'>\n        {{jed \'assign highest available\'/}}\n      <\/button>\n    <\/div>\n    {{/if}}\n    {{if ~field.id == \'attachments\'}}\n    <div class=\'list-of-lines even padding-bottom-xxs\'>\n      {{if ~writeable && ~field.isEditable(~itemData)}}\n      {{partial \'manage/views/items/fields/writeable/partials/uploaded_attachment\' ~itemData.attachments/}}\n      {{else}}\n      {{partial \'manage/views/items/fields/readonly/partials/uploaded_attachment\' ~itemData.attachments/}}\n      {{/if}}\n    <\/div>\n    {{/if}}\n  <\/div>\n<\/div>\n<script>\n  (function() {\n    \$(document).ready(function() {\n      if (!window.defined_once) {\n        \$(\'[data-toggle=\"tooltip\"]\').tooltip();\n        \$(\'body\').on(\'click\', \'#switch button[data-inventory_code]\', function() {\n          \$(\'input[name=\"item[inventory_code]\"]\').val(\$(this).data(\'inventory_code\'));\n          \$(\'#switch button[data-inventory_code]\').removeClass(\'green\').addClass(\'white\');\n          \$(this).removeClass(\'white\').addClass(\'green\');\n          return false;\n        });\n        return window.defined_once = true;\n      }\n    });\n  \n  }).call(this);\n<\/script>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/items/field", "<div id=\'{{>~field.id}}\'>\n  <div class=\'{{if ~fieldColor}}{{>~fieldColor}} {{/if}} field row emboss padding-inset-xs margin-vertical-xxs margin-right-xs\' data-editable=\'{{>~field.isEditable(~itemData)}}\' data-id=\'{{>~field.id}}\' data-required=\'{{>~field.required}}\' data-type=\'field\'>\n    <div class=\'row\'>\n      <div class=\'col1of2 padding-vertical-xs\' data-type=\'key\'>\n        {{if !~field.visibility_dependency_field_id && (~removeable || (~hideable && !~field.required) )}}\n        <a class=\'font-size-m link grey padding-inset-xs\' data-placement=\'top\' data-toggle=\'tooltip\' data-type=\'remove-field\' title=\'{{jed \'Hide this field from all item forms\'/}}\'>\n          <i class=\'fa fa-times-circle\'><\/i>\n        <\/a>\n        {{/if}}\n        <strong class=\'font-size-m inline-block\'>\n          {{>~field.getLabel()}}\n          {{if ~field.required}}*{{/if}}\n        <\/strong>\n      <\/div>\n      <div class=\'col1of2\' data-type=\'value\'>\n        {{if (~writeable && !~itemData) || (~writeable && ~field.isEditable(~itemData))}}\n        {{include tmpl=\"manage/views/items/fields/writeable/\"+~field.type/}}\n        {{else}}\n        <div class=\'padding-vertical-xs font-size-m\' data-value=\'{{>~field.getValue(~itemData, ~field.attribute)}}\'>\n          {{include tmpl=\"manage/views/items/fields/readonly/\"+~field.type/}}\n        <\/div>\n        {{/if}}\n      <\/div>\n    <\/div>\n    {{if ~field.id == \'inventory_code\' && ~itemData && !~itemData.created_at}}\n    <div class=\'row text-align-right\' id=\'switch\' data-for_package=\'{{if ~forPackage}}true{{else}}false{{/if}}\'>\n      <button class=\'button small green\' data-proposal=\'next_code\'>\n        {{jed \'last used +1\'/}}\n      <\/button>\n      <button class=\'button small white\' data-proposal=\'lowest_code\'>\n        {{jed \'fill up gaps\'/}}\n      <\/button>\n      <button class=\'button small white\' data-proposal=\'highest_code\'>\n        {{jed \'assign highest available\'/}}\n      <\/button>\n    <\/div>\n    {{/if}}\n    {{if ~field.id == \'attachments\'}}\n    <div class=\'list-of-lines even padding-bottom-xxs\'>\n      {{if ~writeable && ~field.isEditable(~itemData)}}\n      {{partial \'manage/views/items/fields/writeable/partials/uploaded_attachment\' ~itemData.attachments/}}\n      {{else}}\n      {{partial \'manage/views/items/fields/readonly/partials/uploaded_attachment\' ~itemData.attachments/}}\n      {{/if}}\n    <\/div>\n    {{/if}}\n  <\/div>\n<\/div>\n<script>\n  (function() {\n    \$(document).ready(function() {\n      if (!window.defined_once) {\n        \$(\'[data-toggle=\"tooltip\"]\').tooltip();\n        \$(\'body\').on(\'click\', \'#switch button[data-proposal]\', function() {\n          var button = \$(this);\n          \$.ajax({\n            url: \'/manage/\' + App.InventoryPool.current.id + \'/items/proposed_inventory_codes\',\n            data: { for_package: button.closest(\'#switch\').data(\'for_package\') },\n            dataType: \'json\'\n          }).done(function(codes) {\n            \$(\'input[name=\"item[inventory_code]\"]\').val(codes[button.data(\'proposal\')]);\n            \$(\'#switch button[data-proposal]\').removeClass(\'green\').addClass(\'white\');\n            button.removeClass(\'white\').addClass(\'green\');\n          });\n          return false;\n        });\n        return window.defined_once = true;\n      }\n    });\n  \n  }).call(this);\n<\/script>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/items/fields/readonly/attachment", "");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/items/fields/readonly/autocomplete-search", "{{if ~field.getValue(~itemData, ~field.attribute)}}\n<span>{{>~field.getItemValueLabel(~field.item_value_label, ~itemData)}}<\/span>\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/items/fields/readonly/autocomplete", "{{if ~field.getValue(~itemData, ~field.attribute)}}\n<span>{{>~field.getValueLabel(~field.values, ~field.getValue(~itemData, ~field.attribute))}}<\/span>\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
@@ -13331,6 +13740,7 @@
 (function($) {$.views.templates("manage/views/lists/loading_page", "<span class=\'page loading-page\' data-page=\'{{> ~page}}\'>\n  <div class=\'height-s\'><\/div>\n  <img class=\'margin-horziontal-auto margin-top-xxl margin-bottom-xxl\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n  <div class=\'height-s\'><\/div>\n<\/span>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/lists/no_results", "<div class=\'height-s\'><\/div>\n<h3 class=\'headline-s light padding-inset-xl text-align-center\'>\n  {{jed \"No entries found\"/}}\n<\/h3>\n<div class=\'height-s\'><\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/lists/page", "<span class=\'page\' data-page=\'{{> ~page}}\'>\n  {{for ~entries}}\n  <div class=\'line\'><\/div>\n  {{/for}}\n<\/span>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/lists/page_load_error", "<div class=\'padding-inset-xl text-align-center\'>\n  <p class=\'paragraph-s\'>{{jed \"The list could not be loaded\"/}}<\/p>\n  <button type=\'button\' class=\'button page-load-retry\'>{{jed \"Try again\"/}}<\/button>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/models/explorative_add_line", "<div class=\'line row focus-hover-thin{{if availability().maxAvailableForGroups(~startDate, ~endDate, ~groupIds) <= 0}} grayed-out{{/if}}\' data-id=\'{{>id}}\' data-type=\'model\'>\n  <div class=\'col1of10 line-col no-padding text-align-center\'>\n    <div class=\'table\'>\n      <div class=\'table-row\'>\n        <div class=\'table-cell vertical-align-middle\'>\n          <img class=\'max-width-xxs max-height-xxs\' src=\'/models/{{>id}}/image_thumb\'>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col5of10 line-col text-align-left\'>\n    {{if is_package}}\n    <div class=\'grey-text\'>{{jed \'Package\'/}}<\/div>\n    {{/if}}\n    <strong>\n      {{> name()}}\n    <\/strong>\n  <\/div>\n  <div class=\'col2of10 line-col no-padding text-align-center\'>\n    <span title=\'{{jed \'Available for borrower\'/}}\'>{{>availability().maxAvailableForGroups(~startDate, ~endDate, ~groupIds)}}<\/span>\n    <span title=\'{{jed \'Available in total\'/}}\'>({{>availability().maxAvailableInTotal(~startDate, ~endDate)}})<\/span>\n    /\n    <span title=\'{{jed \'Borrowable items\'/}}\'>{{>availability().total_rentable}}<\/span>\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-right-s text-align-center\'>\n    <a class=\'button white\' data-type=\'select\'>\n      {{jed \"Select\"/}}\n    <\/a>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/models/form/accessory_inline_entry", "<div class=\'row line font-size-xs focus-hover-thin\' data-new data-type=\'inline-entry\'>\n  <input name=\'model[accessories_attributes][{{>~uid}}][inventory_pool_toggle]\' type=\'hidden\' value=\'0,{{current_inventory_pool_id/}}\'>\n  <label class=\'line-col col1of10 text-align-center no-padding\'>\n    <input autocomplete=\'off\' checked name=\'model[accessories_attributes][{{>~uid}}][inventory_pool_toggle]\' type=\'checkbox\' value=\'1,{{current_inventory_pool_id/}}\'>\n  <\/label>\n  <div class=\'line-col col6of10 text-align-left\'>\n    {{>name}}\n    <input name=\'model[accessories_attributes][{{>~uid}}][name]\' type=\'hidden\' value=\'{{>name}}\'>\n  <\/div>\n  <div class=\'line-col col3of10 text-align-right\'>\n    <button class=\'button small inset\' data-remove>Remove<\/button>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/models/form/allocation_inline_entry", "<div class=\'row line font-size-xs focus-hover-thin\' data-new data-type=\'inline-entry\'>\n  <input name=\'model[partitions_attributes][{{>~uid}}][group_id]\' type=\'hidden\' value=\'{{>id}}\'>\n  <div class=\'line-col col3of5 text-align-left\' data-name=\'{{>name}}\'>\n    <a class=\'blue\' href=\'{{>url()}}/edit\'>\n      {{>name}}\n    <\/a>\n  <\/div>\n  <div class=\'line-col col1of5 text-align-center\'>\n    <input autocomplete=\'off\' class=\'width-xs small text-align-center\' name=\'model[partitions_attributes][{{>~uid}}][quantity]\' type=\'text\' value=\'1\'>\n  <\/div>\n  <div class=\'line-col col1of5 text-align-right\'>\n    <button class=\'button small inset\' data-remove>{{jed \"Remove\"/}}<\/button>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
@@ -13357,11 +13767,12 @@
 (function($) {$.views.templates("manage/views/orders/edit/swap_user_modal", "<div class=\'modal medium hide fade ui-modal padding-inset-m padding-horizontal-l\' role=\'dialog\' tabindex=\'-1\'>\n  <form>\n    <div class=\'row padding-vertical-m\'>\n      <div class=\'col1of2\'>\n        <h3 class=\'headline-l\'>{{jed \"Change orderer\"/}}<\/h3>\n      <\/div>\n      <div class=\'col1of2\'>\n        <div class=\'float-right\'>\n          <a aria-hidden=\'true\' class=\'modal-close weak\' data-dismiss=\'modal\' title=\'{{jed \"close dialog\"/}}\' type=\'button\'>\n            {{jed \"Cancel\"/}}\n          <\/a>\n          <button class=\'button white text-ellipsis\' type=\'submit\'>\n            {{jed \"Change orderer\"/}}\n          <\/button>\n        <\/div>\n      <\/div>\n    <\/div>\n    <div class=\'padding-vertical-m hidden\' id=\'errors\'>\n      <div class=\'row emboss red text-align-center font-size-m padding-inset-s\'>\n        <strong><\/strong>\n      <\/div>\n    <\/div>\n    <div class=\'row padding-vertical-m\' id=\'user\'>\n      <div class=\'row emboss padding-inset-m\'>\n        <div class=\'col4of9 text-align-center\' id=\'swapped-person\'>\n          <input autocomplete=\'off\' autofocus=\'autofocus\' class=\'width-m\' data-barcode-scanner-target data-prevent-barcode-scanner-submit id=\'user-id\' placeholder=\'{{jed \'Name / ID\'/}}\' type=\'text\'>\n          <div id=\'selected-user\'><\/div>\n        <\/div>\n        <div class=\'col1of9 text-align-center\'>\n          <i class=\'fa fa-exchange icon-xxl\'><\/i>\n        <\/div>\n        <div class=\'col4of9 text-align-center\'>\n          <p class=\'paragraph-s padding-top-xxs margin-top-xxs\'>\n            <strong>\n              {{>firstname}}\n              {{>lastname}}\n            <\/strong>\n          <\/p>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/form>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/orders/edit/swapped_user", "<div class=\'emboss white padding-inset-xxs\'>\n  <div class=\'row\'>\n    <p class=\'paragraph-s\'>\n      <strong>\n        {{>firstname}}\n        {{>lastname}}\n      <\/strong>\n    <\/p>\n    <div class=\'position-absolute-topright padding-inset-xxs\'>\n      <a class=\'grey padding-inset-xxs\' id=\'remove-user\'>\n        <i class=\'fa fa-times-circle icon-m\'><\/i>\n      <\/a>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/orders/line", "<div class=\'line row focus-hover-thin\' data-id=\'{{>id}}\' data-type=\'order\'>\n  {{include tmpl=\"manage/views/orders/line_\"+state /}}\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/orders/line_approved", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Approved\"/}}<\/strong>\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <a class=\'button white text-ellipsis\' href=\'{{>user().url(\'hand_over\')}}\'>\n    {{if ~accessRight.atLeastRole(~currentUserRole, \"lending_manager\") }}\n    <i class=\'fa fa-mail-forward\'><\/i>\n    {{jed \"Hand Over\"/}}\n    {{else}}\n    {{jed \"Edit\"/}}\n    {{/if}}\n  <\/a>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/orders/line_closed", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Closed\"/}}<\/strong>\n  {{jed \"Contract\"/}}\n  {{>compact_id}}\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <div class=\'multibutton\'>\n    <a class=\'button white text-ellipsis\' href=\'{{>url()}}\' target=\'_blank\'>\n      <i class=\'fa fa-file\'><\/i>\n      {{jed \"Contract\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/orders/line_rejected", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col1of8 line-col text-align-left\'>\n  <strong>{{jed \"Rejected\"/}}<\/strong>\n<\/div>\n<div class=\'col3of8 line-col line-actions\' style=\'text-align: left\'>{{>reject_reason}}<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/orders/line_signed", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Signed\"/}}<\/strong>\n  {{jed \"Contract\"/}}\n  {{>compact_id}}\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <div class=\'multibutton\'>\n    {{if ~accessRight.atLeastRole(~currentUserRole, \"lending_manager\") }}\n    <a class=\'button white text-ellipsis\' href=\'{{>user().url(\'take_back\')}}\'>\n      <i class=\'fa fa-mail-reply\'><\/i>\n      {{jed \"Take Back\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url()}}\' target=\'_blank\'>\n            <i class=\'fa fa-file-alt\'><\/i>\n            {{jed \"Contract\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n    {{else}}\n    <a class=\'button white text-ellipsis\' href=\'{{>url()}}\' target=\'_blank\'>\n      <i class=\'fa fa-file-alt\'><\/i>\n      {{jed \"Contract\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n    {{/if}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/orders/line_submitted", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>{{include tmpl=\'manage/views/purposes/cell\'/}}<\/div>\n<div class=\'col2of8 line-col line-actions line-actions-column\'>\n  <div class=\'multibutton\'>\n    <a class=\'button white text-ellipsis\' data-order-approve>\n      <i class=\'fa fa-thumbs-up\'><\/i>\n      {{if to_be_verified()}}\n      {{jed \"Verify\"/}} + {{jed \"Approve\"/}}\n      {{else}}\n      {{jed \"Approve\"/}}\n      {{/if}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>editPath()}}\'>\n            <i class=\'fa fa-edit\'><\/i>\n            {{jed \"Edit\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item red\' data-order-reject>\n            <i class=\'fa fa-thumbs-down\'><\/i>\n            {{jed \"Reject\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/line_approved", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}{{include tmpl=\'manage/views/orders/pickup_location_indicator\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Approved\"/}}<\/strong>\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <a class=\'button white text-ellipsis\' href=\'{{>user().url(\'hand_over\')}}\'>\n    {{if ~accessRight.atLeastRole(~currentUserRole, \"lending_manager\") }}\n    <i class=\'fa fa-mail-forward\'><\/i>\n    {{jed \"Hand Over\"/}}\n    {{else}}\n    {{jed \"Edit\"/}}\n    {{/if}}\n  <\/a>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/line_closed", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}{{include tmpl=\'manage/views/orders/pickup_location_indicator\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Closed\"/}}<\/strong>\n  {{jed \"Contract\"/}}\n  {{>compact_id}}\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <div class=\'multibutton\'>\n    <a class=\'button white text-ellipsis\' href=\'{{>url()}}\' target=\'_blank\'>\n      <i class=\'fa fa-file\'><\/i>\n      {{jed \"Contract\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/line_rejected", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}{{include tmpl=\'manage/views/orders/pickup_location_indicator\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col1of8 line-col text-align-left\'>\n  <strong>{{jed \"Rejected\"/}}<\/strong>\n<\/div>\n<div class=\'col3of8 line-col line-actions\' style=\'text-align: left\'>{{>reject_reason}}<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/line_signed", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}{{include tmpl=\'manage/views/orders/pickup_location_indicator\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>\n  <strong>{{jed \"Signed\"/}}<\/strong>\n  {{jed \"Contract\"/}}\n  {{>compact_id}}\n<\/div>\n<div class=\'col2of8 line-col line-actions\'>\n  <div class=\'multibutton\'>\n    {{if ~accessRight.atLeastRole(~currentUserRole, \"lending_manager\") }}\n    <a class=\'button white text-ellipsis\' href=\'{{>user().url(\'take_back\')}}\'>\n      <i class=\'fa fa-mail-reply\'><\/i>\n      {{jed \"Take Back\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url()}}\' target=\'_blank\'>\n            <i class=\'fa fa-file-alt\'><\/i>\n            {{jed \"Contract\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n    {{else}}\n    <a class=\'button white text-ellipsis\' href=\'{{>url()}}\' target=\'_blank\'>\n      <i class=\'fa fa-file-alt\'><\/i>\n      {{jed \"Contract\"/}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'value_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Value List\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>url(\'picking_list\')}}\' target=\'_blank\'>\n            <i class=\'fa fa-list-ol\'><\/i>\n            {{jed \"Picking List\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n    {{/if}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/line_submitted", "{{partial \'manage/views/users/cell\' user() \'{\"grid\":\"col1of8\"}\'/}}\n<div class=\'col1of8 line-col\'>{{diffToday created_at/}}<\/div>\n<div class=\'col1of8 line-col text-align-center\' data-type=\'lines-cell\'>{{include tmpl=\'manage/views/reservations/cell\'/}}{{include tmpl=\'manage/views/orders/pickup_location_indicator\'/}}<\/div>\n<div class=\'col1of8 line-col\'>\n  {{>getMaxRange()}}\n  {{jed getMaxRange() \"day\" \"days\"/}}\n<\/div>\n<div class=\'col2of8 line-col text-align-left\'>{{include tmpl=\'manage/views/purposes/cell\'/}}<\/div>\n<div class=\'col2of8 line-col line-actions line-actions-column\'>\n  <div class=\'multibutton\'>\n    <a class=\'button white text-ellipsis\' data-order-approve>\n      <i class=\'fa fa-thumbs-up\'><\/i>\n      {{if to_be_verified()}}\n      {{jed \"Verify\"/}} + {{jed \"Approve\"/}}\n      {{else}}\n      {{jed \"Approve\"/}}\n      {{/if}}\n    <\/a>\n    <div class=\'dropdown-holder inline-block\'>\n      <div class=\'button white dropdown-toggle\'>\n        <div class=\'arrow down\'><\/div>\n      <\/div>\n      <ul class=\'dropdown right\'>\n        <li>\n          <a class=\'dropdown-item\' href=\'{{>editPath()}}\'>\n            <i class=\'fa fa-edit\'><\/i>\n            {{jed \"Edit\"/}}\n          <\/a>\n        <\/li>\n        <li>\n          <a class=\'dropdown-item red\' data-order-reject>\n            <i class=\'fa fa-thumbs-down\'><\/i>\n            {{jed \"Reject\"/}}\n          <\/a>\n        <\/li>\n      <\/ul>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/orders/pickup_location_indicator", "{{if alternativePickupLocationsEnabled()}}\n<span class=\'pickup-location-indicator\'>\n  {{if hasAlternativePickupLocation()}}<i class=\'fa fa-truck\'><\/i>{{/if}}\n<\/span>\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/orders/reject_modal", "<div class=\'modal medium hide fade ui-modal padding-inset-m padding-horizontal-l\' role=\'dialog\' tabindex=\'-1\'>\n  <form action=\'/manage/{{current_inventory_pool_id/}}/orders/{{>id}}/reject\' method=\'post\'>\n    {{csrf_token/}}\n    <div class=\'row padding-vertical-m\'>\n      <div class=\'col1of2\'>\n        <h3 class=\'headline-l\'>{{jed \"Reject order\"/}}<\/h3>\n        <h3 class=\'headline-s light\'>\n          {{>user().firstname}}\n          {{>user().lastname}}\n        <\/h3>\n      <\/div>\n      <div class=\'col1of2\'>\n        <div class=\'float-right\'>\n          <a aria-hidden=\'true\' class=\'modal-close weak\' data-dismiss=\'modal\' title=\'{{jed \"close dialog\"/}}\' type=\'button\'>\n            {{jed \"Cancel\"/}}\n          <\/a>\n          <button class=\'button red\' type=\'submit\'>\n            <i class=\'fa fa-thumbs-down\'><\/i>\n            {{jed \'Reject\'/}}\n          <\/button>\n        <\/div>\n      <\/div>\n    <\/div>\n    <div class=\'row margin-top-m\'>\n      <div class=\'separated-bottom padding-bottom-m margin-bottom-m\'>\n        <div class=\'row margin-bottom-s emboss padding-inset-s\'>\n          <p class=\'paragraph-s\'>{{>concatenatedPurposes()}}<\/p>\n        <\/div>\n      <\/div>\n      <div class=\'modal-body\'>\n        {{for groupedLinesByDateRange(true)}}\n        <div class=\'padding-bottom-m margin-bottom-m no-last-child-margin\'>\n          <div class=\'row margin-bottom-s\'>\n            <div class=\'col1of2\'>\n              <p>\n                {{date start_date/}}\n                -\n                {{date end_date/}}\n              <\/p>\n            <\/div>\n            <div class=\'col1of2 text-align-right\'>\n              <strong>{{diffDatesInDays start_date end_date/}}<\/strong>\n            <\/div>\n          <\/div>\n          {{for reservations}}\n          <div class=\'row\'>\n            <div class=\'col1of8 text-align-center\'>\n              <div class=\'paragraph-s\'>\n                {{if subreservations}}\n                {{sum subreservations \"quantity\"/}}\n                {{else}}\n                {{> quantity}}\n                {{/if}}\n              <\/div>\n            <\/div>\n            <div class=\'col7of8\'>\n              <div class=\'paragraph-s\'>\n                <strong>{{>model().name()}}<\/strong>\n              <\/div>\n            <\/div>\n          <\/div>\n          {{/for}}\n        <\/div>\n        {{/for}}\n      <\/div>\n    <\/div>\n    <div class=\'row separated-top padding-top-m\'>\n      <div class=\'col1of1 padding-bottom-s\'>\n        <p>{{jed \"Write a comment. The comment will be part of the rejection e-mail.\"/}}<\/p>\n      <\/div>\n      <textarea autofocus=\'autofocus\' class=\'col1of1 height-s\' id=\'rejection-comment\' name=\'comment\'><\/textarea>\n    <\/div>\n  <\/form>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/orders/rejected_button", "{{jed \"Rejected\"/}}\n<i class=\'fa fa-thumbs-down\'><\/i>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/purposes/cell", "{{if concatenatedPurposes().length > 60}}\n<span class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>concatenatedPurposes()}}\'>\n  {{truncate concatenatedPurposes() 60 \"...\"/}}\n<\/span>\n{{else}}\n{{> concatenatedPurposes()}}\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
@@ -13371,19 +13782,19 @@
 (function($) {$.views.templates("manage/views/reservations/assign/autocomplete_element", "<li class=\'separated-bottom exclude-last-child width-xl\'>\n  <a>\n    <div class=\'row\'>\n      <div class=\'col1of3\'>\n        <strong>\n          {{>inventoryCode}}\n        <\/strong>\n      <\/div>\n      <div class=\'col2of3 text-ellipsis\' title=\'{{>name}}\'>\n        <span class=\'grey-text\'>{{>name}}<\/span>\n      <\/div>\n    <\/div>\n  <\/a>\n<\/li>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/cell", "{{>quantity()}}\n{{jed quantity() \"Item\" \"Items\"/}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/explorative_add_dialog", "<div class=\'modal fade ui-modal medium\' role=\'dialog\' tabindex=\'-1\'>\n  <div class=\'modal-header row padding-bottom-s\'>\n    <div class=\'col4of5\'>\n      <h2 class=\'headline-l\'>{{jed \'Models\'/}} {{jed \'by browsing categories\'/}}<\/h2>\n      <h3 class=\'headline-m light\'>({{date startDate/}} - {{date endDate/}})<\/h3>\n    <\/div>\n    <div class=\'col1of5 text-align-right\'>\n      <div class=\'modal-close\'>{{jed \"Cancel\"/}}<\/div>\n    <\/div>\n  <\/div>\n  <div class=\'modal-body separated-top\'>\n    <div class=\'table\'>\n      <div class=\'table-row\'>\n        <div class=\'col1of4 table-cell separated-right padding-inset-m\' id=\'categories\'>\n          <div class=\'row padding-inset-s\'>\n            <input autocomplete=\'off\' class=\'small\' id=\'category-search\' placeholder=\'{{jed \'Search category\'/}}\' type=\'text\'>\n          <\/div>\n          <div id=\'category-root\'><\/div>\n          <div id=\'category-current\'><\/div>\n          <div class=\'row padding-bottom-s\' id=\'category-list\'>\n            <div class=\'height-xs\'><\/div>\n            <img class=\'margin-horziontal-auto margin-top-xxl margin-bottom-xxl\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n          <\/div>\n        <\/div>\n        <div class=\'table-cell col3of4 list-of-lines even min-height-l\' id=\'models\'>\n          <div class=\'height-s\'><\/div>\n          <img class=\'margin-horziontal-auto margin-top-xxl margin-bottom-xxl\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n          <div class=\'height-s\'><\/div>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'modal-footer\'><\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/grouped_lines", "<div class=\'emboss deep padding-bottom-s margin-bottom-m\' data-selected-lines-container>\n  <div class=\'row\'>\n    <div class=\'col1of2 padding-vertical-s\'>\n      <label class=\'padding-inset-s inline\'>\n        <input autocomplete=\'off\' data-select-lines type=\'checkbox\'>\n      <\/label>\n      <p class=\'paragraph-s inline\'>\n        {{day start_date/}}\n        {{date start_date/}}\n        -\n        {{day end_date/}}\n        {{date end_date/}}\n      <\/p>\n    <\/div>\n    <div class=\'col1of2 padding-inset-s text-align-right\'>\n      <p class=\'paragraph-s inline\'>\n        {{diffDatesInDays start_date end_date/}}\n      <\/p>\n    <\/div>\n  <\/div>\n  <div class=\'row\'>\n    {{partial ~linePartial reservations #view.ctx/}}\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/grouped_lines", "<div class=\'emboss deep padding-bottom-s margin-bottom-m\' data-selected-lines-container>\n  {{if ~showCourierSelectAll}}\n  <div class=\'grouped-lines-header row\'>\n    <div class=\'col1of2 padding-vertical-s\'>\n      <label class=\'padding-inset-s inline\'>\n        <input autocomplete=\'off\' data-select-lines type=\'checkbox\'>\n      <\/label>\n      <p class=\'paragraph-s inline\'>\n        {{day start_date/}}\n        {{date start_date/}}\n        -\n        {{day end_date/}}\n        {{date end_date/}}\n      <\/p>\n    <\/div>\n    <div class=\'col1of2 padding-inset-s text-align-right\'>\n      <p class=\'paragraph-s inline\'>\n        {{diffDatesInDays start_date end_date/}}\n      <\/p>\n    <\/div>\n    <label class=\'font-normal\' data-courier-select-all>\n      <input autocomplete=\'off\' data-select-courier-lines type=\'checkbox\' {{if !~canToggleCourier}}disabled{{/if}}>\n      {{jed \"Select all\"/}}\n    <\/label>\n  <\/div>\n  <div class=\'row\'>\n    {{partial ~linePartial reservations #view.ctx/}}\n  <\/div>\n  {{else}}\n  <div class=\'row\'>\n    <div class=\'col1of2 padding-vertical-s\'>\n      <label class=\'padding-inset-s inline\'>\n        <input autocomplete=\'off\' data-select-lines type=\'checkbox\'>\n      <\/label>\n      <p class=\'paragraph-s inline\'>\n        {{day start_date/}}\n        {{date start_date/}}\n        -\n        {{day end_date/}}\n        {{date end_date/}}\n      <\/p>\n    <\/div>\n    <div class=\'col1of2 padding-inset-s text-align-right\'>\n      <p class=\'paragraph-s inline\'>\n        {{diffDatesInDays start_date end_date/}}\n      <\/p>\n    <\/div>\n  <\/div>\n  <div class=\'row\'>\n    {{partial ~linePartial reservations #view.ctx/}}\n  <\/div>\n  {{/if}}\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/grouped_lines_with_action_date", "<h3 class=\'headline-s padding-inset-s\'>\n  {{if ~moment(date).endOf(\"day\").diff(~moment().endOf(\"day\"), \"days\") == 0}}\n  <strong>{{jed \"Today\"/}}<\/strong>\n  {{else}}\n  {{day date/}}\n  {{date date/}}\n  {{/if}}\n<\/h3>\n{{partial \"manage/views/reservations/grouped_lines\" groups #view.ctx/}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/hand_over_line", "{{if model_id}}\n{{partial \'manage/views/reservations/hand_over_line/item_line\' #view.data #view.ctx/}}\n{{else option_id}}\n{{partial \'manage/views/reservations/hand_over_line/option_line\' #view.data #view.ctx/}}\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/hand_over_line/assigned_item", "<input autocomplete=\'off\' class=\'small width-full has-addon text-align-center\' data-assign-item disabled id=\'assigned-item-{{>id}}\' type=\'text\' value=\'{{>item().inventory_code}}\'>\n<label class=\'addon small transparent no-padding\' data-remove-assignment for=\'assigned-item-{{>id}}\'>\n  <span class=\'link grey padding-inset-xs vertical-align-middle\'>\n    <i class=\'fa fa-times-circle\'><\/i>\n  <\/span>\n<\/label>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/hand_over_line/item_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'item_line\'>\n  <div class=\'{{if ~renderAvailability && anyProblems()}}line-info red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col2of10 line-col text-align-center\'>\n    <div class=\'row\'>\n      {{if item()}}\n      {{partial \'manage/views/reservations/hand_over_line/assigned_item\' #view.data/}}\n      {{else}}\n      {{partial \'manage/views/reservations/hand_over_line/unassigned_item\' #view.data/}}\n      {{/if}}\n    <\/div>\n  <\/div>\n  <div class=\'col4of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n    {{if item() && item().children().all().length}}\n    <ul style=\'font-size: 0.8em; list-style-type: disc; margin-left: 1.5em;\'>\n      {{for item().children().all()}}\n      <li>\n        {{>to_s}}\n      <\/li>\n      {{/for}}\n    <\/ul>\n    {{/if}}\n    {{if model().accessory_names && model().accessory_names.length}}\n    <br>\n    <span>{{>model().accessory_names}}<\/span>\n    {{/if}}\n    {{if model().hand_over_note}}\n    <br>\n    <span class=\'grey-text\'>{{>model().hand_over_note}}<\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if order()}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>order().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n    {{else}}\n    {{if line_purpose}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>line_purpose}}\'>\n      <i class=\'fa fa-comment fa-flip-horizontal lightgrey\'><\/i>\n    <\/div>\n    {{/if}}\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-swap-model>\n              <i class=\'fa fa-exchange\'><\/i>\n              {{jed \"Swap Model\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-line>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/hand_over_line/option_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'option_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col\'>\n    <input class=\'small width-full text-align-center\' data-line-quantity type=\'text\' value=\'{{>quantity}}\'>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span class=\'grey-text\'>{{>option().inventory_code}}<\/span>\n  <\/div>\n  <div class=\'col4of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\'>{{>option().name()}}<\/strong>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if order()}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>order().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n    {{else}}\n    {{if line_purpose}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>line_purpose}}\'>\n      <i class=\'fa fa-comment fa-flip-horizontal lightgrey\'><\/i>\n    <\/div>\n    {{/if}}\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \'Change entry\'/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-line>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/hand_over_line/item_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'item_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col2of10 line-col text-align-center\'>\n    <div class=\'row\'>\n      {{if item()}}\n      {{partial \'manage/views/reservations/hand_over_line/assigned_item\' #view.data/}}\n      {{else}}\n      {{partial \'manage/views/reservations/hand_over_line/unassigned_item\' #view.data/}}\n      {{/if}}\n    <\/div>\n  <\/div>\n  <div class=\'{{if alternativePickupLocationsEnabled()}}col3of10{{else}}col4of10{{/if}} line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n    {{if item() && item().children().all().length}}\n    <ul style=\'font-size: 0.8em; list-style-type: disc; margin-left: 1.5em;\'>\n      {{for item().children().all()}}\n      <li>\n        {{>to_s}}\n      <\/li>\n      {{/for}}\n    <\/ul>\n    {{/if}}\n    {{if model().accessory_names && model().accessory_names.length}}\n    <br>\n    <span>{{>model().accessory_names}}<\/span>\n    {{/if}}\n    {{if model().hand_over_note}}\n    <br>\n    <span class=\'grey-text\'>{{>model().hand_over_note}}<\/span>\n    {{/if}}\n    {{if showsPickupLocation()}}\n    <br>\n    <span class=\'orange-text\' data-pickup-location>\n      {{jed \"Pickup location\"/}}: {{>pickupLocationName()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if order()}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>order().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n    {{else}}\n    {{if line_purpose}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>line_purpose}}\'>\n      <i class=\'fa fa-comment fa-flip-horizontal lightgrey\'><\/i>\n    <\/div>\n    {{/if}}\n    {{/if}}\n  <\/div>\n  {{if alternativePickupLocationsEnabled()}}\n  <div class=\'col1of10 line-col text-align-left\'>\n    {{if showsHandedToCourierForPickup()}}\n    <label class=\'font-normal\'>\n      <input autocomplete=\'off\' data-toggle-courier-to-pickup type=\'checkbox\' {{if handedToCourierForPickup()}}checked{{/if}} {{if !~canToggleCourier}}disabled{{/if}}>\n      <span>{{jed \"Handed to courier\"/}}<\/span>\n    <\/label>\n    {{/if}}\n  <\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-swap-model>\n              <i class=\'fa fa-exchange\'><\/i>\n              {{jed \"Swap Model\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-line>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/hand_over_line/option_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'option_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col\'>\n    <input class=\'small width-full text-align-center\' data-line-quantity type=\'text\' value=\'{{>quantity}}\'>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span class=\'grey-text\'>{{>option().inventory_code}}<\/span>\n  <\/div>\n  <div class=\'{{if alternativePickupLocationsEnabled()}}col3of10{{else}}col4of10{{/if}} line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\'>{{>option().name()}}<\/strong>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if order()}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>order().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n    {{else}}\n    {{if line_purpose}}\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>line_purpose}}\'>\n      <i class=\'fa fa-comment fa-flip-horizontal lightgrey\'><\/i>\n    <\/div>\n    {{/if}}\n    {{/if}}\n  <\/div>\n  {{if alternativePickupLocationsEnabled()}}\n  <div class=\'col1of10 line-col text-align-left\'>\n  <\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \'Change entry\'/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-line>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/hand_over_line/unassigned_item", "<form data-assign-item-form>\n  <input autocomplete=\'off\' class=\'small width-full has-addon text-align-center\' data-assign-item id=\'assigned-item-{{>id}}\' type=\'text\'>\n  <label class=\'addon small transparent padding-right-s\' for=\'assigned-item-{{>id}}\'>\n    <div class=\'arrow down\'><\/div>\n  <\/label>\n<\/form>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/order_line", "<div class=\'order-line line light row focus-hover-thin\' data-ids=\'{{JSON ids/}}\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span>\n      {{if subreservations}}\n      {{sum subreservations \"quantity\"/}}\n      {{else}}\n      {{>quantity}}\n      {{/if}}\n    <\/span>\n    {{if ~renderAvailability}}\n    <span class=\'grey-text\'>\n      /\n      {{>effectiveAvailableForUser()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col6of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-left padding-horizontal-m\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON ids/}}\'>\n        {{jed \"Change entry\"/}}\n      <\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model_id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-swap-model>\n              <i class=\'fa fa-exchange\'><\/i>\n              {{jed \"Swap Model\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-lines data-ids=\'{{JSON ids/}}\'>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/order_line", "<div class=\'order-line line light row focus-hover-thin\' data-ids=\'{{JSON ids/}}\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span>\n      {{if subreservations}}\n      {{sum subreservations \"quantity\"/}}\n      {{else}}\n      {{>quantity}}\n      {{/if}}\n    <\/span>\n    {{if ~renderAvailability}}\n    <span class=\'grey-text\'>\n      /\n      {{>effectiveAvailableForUser()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col6of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n    {{if showsPickupLocation()}}\n    <br>\n    <span class=\'orange-text\' data-pickup-location>\n      {{jed \"Pickup location\"/}}: {{>pickupLocationName()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-left padding-horizontal-m\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON ids/}}\'>\n        {{jed \"Change entry\"/}}\n      <\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model_id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-swap-model>\n              <i class=\'fa fa-exchange\'><\/i>\n              {{jed \"Swap Model\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item red\' data-destroy-lines data-ids=\'{{JSON ids/}}\'>\n              <i class=\'fa fa-trash\'><\/i>\n              {{jed \"Delete\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/problems_tooltip", "<div class=\'width-m\'>\n  {{for content}}\n  <div class=\'padding-vertical-xxs\'>\n    <div class=\'padding-inset-s emboss\'>\n      <strong class=\'font-size-m\'>{{>message}}<\/strong>\n    <\/div>\n  <\/div>\n  {{/for}}\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/removing", "<div class=\'emboss blue padding-inset-s\'>\n  <p class=\'paragraph-s\'>\n    <img class=\'margin-right-s max-width-micro\' src=\'/assets/loading-4eebf3d6e9139e863f2be8c14cad4638df21bf050cea16117739b3431837ee0a.gif\'>\n    <strong>\n      {{jed \"Removing items\"/}}\n    <\/strong>\n  <\/p>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/take_back_line", "{{if model_id}}\n{{partial \'manage/views/reservations/take_back_line/item_line\' #view.data #view.ctx/}}\n{{else option_id}}\n{{partial \'manage/views/reservations/take_back_line/option_line\' #view.data #view.ctx/}}\n{{/if}}\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/take_back_line/item_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'item_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col2of10 line-col text-align-center\'>\n    <div class=\'row\'>{{>item().inventory_code}}<\/div>\n  <\/div>\n  <div class=\'col4of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n    {{if model().accessory_names && model().accessory_names.length}}\n    <br>\n    <span>{{>model().accessory_names}}<\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>contract().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems() && item()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' href=\'{{>contract().url()}}\' target=\'_blank\'>\n              <i class=\'fa fa-file-alt\'><\/i>\n              {{jed \"Contract\"/}}\n              {{>contract().compact_id}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-inspect-item data-item-id=\'{{>item_id}}\'>\n              <i class=\'fa fa-search\'><\/i>\n              {{jed \"Inspect\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
-(function($) {$.views.templates("manage/views/reservations/take_back_line/option_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'option_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col\'>\n    <div class=\'row table\'>\n      <div class=\'table-row\'>\n        <div class=\'col2of3 table-cell vertical-align-middle line-height-xxl\'>\n          <input autocomplete=\'off\' class=\'small width-full text-align-center\' data-quantity-returned inputmode=\'numeric\' type=\'text\'>\n        <\/div>\n        <div class=\'col1of3 table-cell vertical-align-middle line-height-xxl\'>\n          <span>/{{>quantity}}<\/span>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span class=\'grey-text\'>{{>option().inventory_code}}<\/span>\n  <\/div>\n  <div class=\'col4of10 line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\'>{{>option().name()}}<\/strong>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>contract().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' href=\'{{>contract().url()}}\' target=\'_blank\'>\n              <i class=\'fa fa-file-alt\'><\/i>\n              {{jed \"Contract\"/}}\n              {{>contract().compact_id}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/take_back_line/item_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'item_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col2of10 line-col text-align-center\'>\n    <div class=\'row\'>{{>item().inventory_code}}<\/div>\n  <\/div>\n  <div class=\'{{if alternativePickupLocationsEnabled()}}col3of10{{else}}col4of10{{/if}} line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\' data-id=\'{{>model().id}}\' data-type=\'model-cell\'>\n      {{>model().name()}}\n    <\/strong>\n    {{if model().accessory_names && model().accessory_names.length}}\n    <br>\n    <span>{{>model().accessory_names}}<\/span>\n    {{/if}}\n    {{if showsPickupLocation()}}\n    <br>\n    <span class=\'orange-text\' data-pickup-location>\n      {{jed \"Pickup location\"/}}: {{>pickupLocationName()}}\n    <\/span>\n    {{/if}}\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>contract().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n  <\/div>\n  {{if alternativePickupLocationsEnabled()}}\n  <div class=\'col1of10 line-col text-align-left\'>\n    {{if showsHandedToCourierForReturn()}}\n    <label class=\'font-normal\'>\n      <input autocomplete=\'off\' data-toggle-courier-to-main type=\'checkbox\' {{if handedToCourierForReturn()}}checked{{/if}} {{if !~canToggleCourier}}disabled{{/if}}>\n      <span>{{jed \"Handed to courier\"/}}<\/span>\n    <\/label>\n    {{/if}}\n  <\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems() && item()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' href=\'{{>contract().url()}}\' target=\'_blank\'>\n              <i class=\'fa fa-file-alt\'><\/i>\n              {{jed \"Contract\"/}}\n              {{>contract().compact_id}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>model().id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n          <li>\n            <a class=\'dropdown-item\' data-inspect-item data-item-id=\'{{>item_id}}\'>\n              <i class=\'fa fa-search\'><\/i>\n              {{jed \"Inspect\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
+(function($) {$.views.templates("manage/views/reservations/take_back_line/option_line", "<div class=\'line light row focus-hover-thin\' data-id=\'{{>id}}\' data-line-type=\'option_line\'>\n  <div class=\'line-info{{if ~renderAvailability && anyProblems()}} red{{/if}}\'><\/div>\n  <div class=\'line-col padding-left-xs\'>\n    <div class=\'row\'>\n      <div class=\'col1of4\'>\n        <label class=\'padding-inset-s\'>\n          <input autocomplete=\'off\' data-select-line type=\'checkbox\'>\n        <\/label>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col\'>\n    <div class=\'row table\'>\n      <div class=\'table-row\'>\n        <div class=\'col2of3 table-cell vertical-align-middle line-height-xxl\'>\n          <input autocomplete=\'off\' class=\'small width-full text-align-center\' data-quantity-returned inputmode=\'numeric\' type=\'text\'>\n        <\/div>\n        <div class=\'col1of3 table-cell vertical-align-middle line-height-xxl\'>\n          <span>/{{>quantity}}<\/span>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <span class=\'grey-text\'>{{>option().inventory_code}}<\/span>\n  <\/div>\n  <div class=\'{{if alternativePickupLocationsEnabled()}}col3of10{{else}}col4of10{{/if}} line-col text-align-left\'>\n    <strong class=\'test-fix-timeline\'>{{>option().name()}}<\/strong>\n  <\/div>\n  <div class=\'col1of10 line-col text-align-center\'>\n    <div class=\'tooltip\' data-tooltip-template=\'manage/views/purposes/tooltip\' title=\'{{>contract().purpose}}\'>\n      <i class=\'fa fa-comment\'><\/i>\n    <\/div>\n  <\/div>\n  {{if alternativePickupLocationsEnabled()}}\n  <div class=\'col1of10 line-col text-align-left\'>\n  <\/div>\n  {{/if}}\n  <div class=\'col1of10 line-col text-align-center\'>\n    {{if ~renderAvailability && anyProblems()}}\n    <div class=\'emboss red padding-inset-xxs-alt text-align-center tooltip\' data-tooltip-data=\'{{JSON getProblems()/}}\' data-tooltip-template=\'manage/views/reservations/problems_tooltip\'>\n      <strong>{{>getProblems().length}}<\/strong>\n    <\/div>\n    {{else ~renderAvailability && !anyProblems()}}\n    <div class=\'padding-inset-xxs-alt text-align-center\'>\n      <i class=\'fa fa-check\'><\/i>\n    <\/div>\n    {{/if}}\n  <\/div>\n  <div class=\'col2of10 line-col line-actions padding-left-xxs padding-right-s\'>\n    <div class=\'multibutton\'>\n      <button class=\'button white text-ellipsis\' data-edit-lines data-ids=\'{{JSON [id]/}}\'>{{jed \"Change entry\"/}}<\/button>\n      <div class=\'dropdown-holder inline-block\'>\n        <div class=\'button white dropdown-toggle\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' href=\'{{>contract().url()}}\' target=\'_blank\'>\n              <i class=\'fa fa-file-alt\'><\/i>\n              {{jed \"Contract\"/}}\n              {{>contract().compact_id}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/reservations/tooltip", "<div class=\'min-width-l\'>\n  {{for groupedLinesByDateRange(true)}}\n  <div class=\'exclude-last-child padding-bottom-m margin-bottom-m no-last-child-margin\'>\n    <div class=\'row margin-bottom-s\'>\n      <div class=\'col1of2\'>\n        <span>\n          {{date start_date/}}\n          -\n          {{date end_date/}}\n        <\/span>\n      <\/div>\n      <div class=\'col1of2 text-align-right\'>\n        <strong>{{diffDatesInDays start_date end_date/}}<\/strong>\n      <\/div>\n    <\/div>\n    {{for reservations}}\n    <div class=\'row padding-top-xs\'>\n      <div class=\'col1of8 text-align-center\'>\n        <div class=\'paragraph-s line-height-s\'>\n          {{if ~quantity}}\n          {{>~quantity}}\n          {{else subreservations}}\n          {{sum subreservations \"quantity\"/}}\n          {{else}}\n          {{>quantity}}\n          {{/if}}\n        <\/div>\n      <\/div>\n      <div class=\'col7of8\'>\n        <div class=\'paragraph-s line-height-s text-ellipsis width-full padding-right-s\'>\n          <strong>{{>model().name()}}<\/strong>\n        <\/div>\n      <\/div>\n    <\/div>\n    {{/for}}\n  <\/div>\n  {{/for}}\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function($) {$.views.templates("manage/views/software/line", "<div class=\'line row focus-hover-thin\' data-id=\'{{>id}}\' data-is_package=\'{{>is_package}}\' data-type=\'model\'>\n  <div class=\'col1of10 line-col text-align-center no-padding\'>\n    <div class=\'table\'>\n      <div class=\'table-row\'>\n        <div class=\'table-cell vertical-align-middle\'>\n          <img class=\'max-width-xxs max-height-xxs\' src=\'/models/{{>id}}/image_thumb\'>\n        <\/div>\n      <\/div>\n    <\/div>\n  <\/div>\n  <div class=\'col4of10 line-col text-align-left\'>\n    {{if is_package}}\n    <div class=\'grey-text\'>{{jed \'Package\'/}}<\/div>\n    {{/if}}\n    <strong class=\'test-fix-timeline\'>\n      {{> name()}}\n    <\/strong>\n  <\/div>\n  <div class=\'col3of10 line-col text-align-center\'>\n    <span title=\'{{jed \'in stock\'/}}\'>{{> availability().in_stock}}<\/span>\n    /\n    <span title=\'{{jed \'rentable\'/}}\'>{{> availability().total_rentable}}<\/span>\n  <\/div>\n  <div class=\'col2of8 line-col line-actions padding-right-xs\'>\n    <div class=\'multibutton width-full text-align-right\'>\n      <a class=\'button white text-ellipsis col4of5 negative-margin-right-xxs\' href=\'{{>url(\'edit\')}}\' title=\'{{jed \'Edit Software\'/}}\'>\n        {{jed \"Edit Software\"/}}\n      <\/a>\n      <div class=\'dropdown-holder inline-block col1of5\'>\n        <div class=\'button white dropdown-toggle width-full no-padding text-align-center\'>\n          <div class=\'arrow down\'><\/div>\n        <\/div>\n        <ul class=\'dropdown right\'>\n          <li>\n            <a class=\'dropdown-item\' data-model-id=\'{{>id}}\' data-open-time-line>\n              <i class=\'fa fa-align-left\'><\/i>\n              {{jed \"Timeline\"/}}\n            <\/a>\n          <\/li>\n        <\/ul>\n      <\/div>\n    <\/div>\n  <\/div>\n<\/div>\n");})((typeof jQuery !== "undefined" && jQuery !== null) ? jQuery : {views: jsviews});
 (function() {
